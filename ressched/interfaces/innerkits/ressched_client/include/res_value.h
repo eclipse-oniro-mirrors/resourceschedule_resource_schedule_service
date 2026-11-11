@@ -622,6 +622,7 @@ enum DeviceStatus : int64_t {
     MEMORY_LEVEL = 3,
     HIGH_LOAD = 4,
     DEVICE_IDLE = 5,
+    SA_WORK_SCHEDULE = 6,
 };
 
 /**
