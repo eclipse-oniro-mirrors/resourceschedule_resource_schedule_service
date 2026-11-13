@@ -248,7 +248,7 @@ HWTEST_F(ResSchedClientTest, ReportSyncEventMutexBeforeStart001, Function | Medi
     nlohmann::json payload;
     payload.emplace("pid", 1);
     nlohmann::json reply;
-    int32_t ret = ResSchedClient::GetInstance().ReportSyncEvent(resType, 0, payload, reply);
+    int32_t ret = ResSchedJsonClient::GetInstance().ReportSyncEvent(resType, 0, payload, reply);
     // 权限校验失败或超时，返回err
     EXPECT_NE(ret, 0);
 }
