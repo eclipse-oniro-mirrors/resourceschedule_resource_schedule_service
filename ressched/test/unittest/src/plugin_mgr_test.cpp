@@ -2186,5 +2186,141 @@ HWTEST_F(PluginMgrTest, PluginMgrTest_IsPluginRunning_002, TestSize.Level1)
 }
 #endif
 
+/**
+ * @tc.name: ResPairHashTest_001
+ * @tc.desc: Test ResPair hash function with different values
+ * @tc.type: FUNC
+ * @tc.require: issue1583
+ */
+HWTEST_F(PluginMgrTest, ResPairHashTest_001, TestSize.Level1)
+{
+    OHOS::ResourceSchedule::ResPair pair1(100, 200);
+    OHOS::ResourceSchedule::ResPair pair2(100, 200);
+    OHOS::ResourceSchedule::ResPair pair3(200, 100);
+    OHOS::ResourceSchedule::ResPair pair4(0, 0);
+    
+    std::hash<OHOS::ResourceSchedule::ResPair> hasher;
+    
+    // Test that same pairs produce same hash
+    size_t hash1 = hasher(pair1);
+    size_t hash2 = hasher(pair2);
+    EXPECT_EQ(hash1, hash2);
+    
+    // Test that different pairs produce different hashes
+    size_t hash3 = hasher(pair3);
+    size_t hash4 = hasher(pair4);
+    EXPECT_NE(hash1, hash3);
+    EXPECT_NE(hash1, hash4);
+    EXPECT_NE(hash3, hash4);
+}
+
+/**
+ * @tc.name: ResPairHashTest_002
+ * @tc.desc: Test ResPair hash function with boundary values and verify no collision.
+ * @tc.type: FUNC
+ * @tc.require: issue1583
+ */
+HWTEST_F(PluginMgrTest, ResPairHashTest_002, TestSize.Level1)
+{
+    const OHOS::ResourceSchedule::ResPair zeroPair(0, 0);
+    const OHOS::ResourceSchedule::ResPair maxPair(std::numeric_limits<uint32_t>::max(),
+        std::numeric_limits<int64_t>::max());
+    const OHOS::ResourceSchedule::ResPair minPair(std::numeric_limits<uint32_t>::max(),
+        std::numeric_limits<int64_t>::min());
+    const OHOS::ResourceSchedule::ResPair minValuePair(0, std::numeric_limits<int64_t>::min());
+    const OHOS::ResourceSchedule::ResPair negativePair(std::numeric_limits<uint32_t>::max(), -1);
+
+    std::hash<OHOS::ResourceSchedule::ResPair> hasher;
+    // The hash result must be stable for the same input.
+    EXPECT_EQ(hasher(zeroPair), hasher(OHOS::ResourceSchedule::ResPair(0, 0)));
+    EXPECT_EQ(hasher(maxPair), hasher(OHOS::ResourceSchedule::ResPair(std::numeric_limits<uint32_t>::max(),
+        std::numeric_limits<int64_t>::max())));
+
+    std::unordered_set<OHOS::ResourceSchedule::ResPair> pairSet;
+    pairSet.insert(zeroPair);
+    pairSet.insert(maxPair);
+    pairSet.insert(minPair);
+    pairSet.insert(minValuePair);
+    pairSet.insert(negativePair);
+    EXPECT_EQ(pairSet.size(), static_cast<size_t>(5));
+    EXPECT_NE(pairSet.find(zeroPair), pairSet.end());
+    EXPECT_NE(pairSet.find(maxPair), pairSet.end());
+    EXPECT_NE(pairSet.find(minPair), pairSet.end());
+    EXPECT_NE(pairSet.find(minValuePair), pairSet.end());
+    EXPECT_NE(pairSet.find(negativePair), pairSet.end());
+    EXPECT_EQ(pairSet.find(OHOS::ResourceSchedule::ResPair(1, 0)), pairSet.end());
+}
+
+/**
+ * @tc.name: ResPairHashTest_003
+ * @tc.desc: Test ResPair hash function is sensitive to the order and type of the pair members.
+ * @tc.type: FUNC
+ * @tc.require: issue1583
+ */
+HWTEST_F(PluginMgrTest, ResPairHashTest_003, TestSize.Level1)
+{
+    std::hash<OHOS::ResourceSchedule::ResPair> hasher;
+    // Swapping resType and value should produce different hash values.
+    EXPECT_NE(hasher(OHOS::ResourceSchedule::ResPair(100, 200)),
+        hasher(OHOS::ResourceSchedule::ResPair(200, 100)));
+    // Keeping one member unchanged should change the hash value.
+    EXPECT_NE(hasher(OHOS::ResourceSchedule::ResPair(100, 200)),
+        hasher(OHOS::ResourceSchedule::ResPair(100, 201)));
+    EXPECT_NE(hasher(OHOS::ResourceSchedule::ResPair(100, 200)),
+        hasher(OHOS::ResourceSchedule::ResPair(101, 200)));
+    EXPECT_NE(hasher(OHOS::ResourceSchedule::ResPair(100, 200)),
+        hasher(OHOS::ResourceSchedule::ResPair(100, -200)));
+}
+
+/**
+ * @tc.name: ResPairHashTest_004
+ * @tc.desc: Test ResPair can be used as the key of unordered_map and duplicate keys are merged.
+ * @tc.type: FUNC
+ * @tc.require: issue1583
+ */
+HWTEST_F(PluginMgrTest, ResPairHashTest_004, TestSize.Level1)
+{
+    std::unordered_map<OHOS::ResourceSchedule::ResPair, int32_t> pairMap;
+    pairMap[OHOS::ResourceSchedule::ResPair(1, 1)] = 1;
+    pairMap[OHOS::ResourceSchedule::ResPair(1, 2)] = 2;
+    // Duplicate key should overwrite the previous value instead of adding a new item.
+    pairMap[OHOS::ResourceSchedule::ResPair(1, 1)] = 3;
+    EXPECT_EQ(pairMap.size(), static_cast<size_t>(2));
+
+    auto iter = pairMap.find(OHOS::ResourceSchedule::ResPair(1, 1));
+    ASSERT_NE(iter, pairMap.end());
+    EXPECT_EQ(iter->second, 3);
+
+    iter = pairMap.find(OHOS::ResourceSchedule::ResPair(1, 2));
+    ASSERT_NE(iter, pairMap.end());
+    EXPECT_EQ(iter->second, 2);
+
+    EXPECT_EQ(pairMap.find(OHOS::ResourceSchedule::ResPair(2, 1)), pairMap.end());
+}
+
+/**
+ * @tc.name: ResPairHashTest_005
+ * @tc.desc: Test ResPair hash function distributes sequential pairs into distinct buckets.
+ * @tc.type: FUNC
+ * @tc.require: issue1583
+ */
+HWTEST_F(PluginMgrTest, ResPairHashTest_005, TestSize.Level1)
+{
+    constexpr uint32_t PAIR_COUNT = 1000;
+    std::hash<OHOS::ResourceSchedule::ResPair> hasher;
+    std::unordered_set<size_t> hashSet;
+    for (uint32_t i = 0; i < PAIR_COUNT; i++) {
+        hashSet.insert(hasher(OHOS::ResourceSchedule::ResPair(i, static_cast<int64_t>(i))));
+    }
+    // Sequential pairs should not collapse into a small number of hash values.
+    EXPECT_EQ(hashSet.size(), static_cast<size_t>(PAIR_COUNT));
+
+    hashSet.clear();
+    for (uint32_t i = 0; i < PAIR_COUNT; i++) {
+        hashSet.insert(hasher(OHOS::ResourceSchedule::ResPair(0, static_cast<int64_t>(i))));
+    }
+    EXPECT_EQ(hashSet.size(), static_cast<size_t>(PAIR_COUNT));
+}
+
 } // namespace ResourceSchedule
 } // namespace OHOS
