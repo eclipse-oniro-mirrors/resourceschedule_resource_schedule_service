@@ -455,6 +455,8 @@ enum : uint32_t {
     RES_TYPE_START_BACKGROUND_LOADER_TASK = 219,
     // bgtask inner event
     RES_TYPE_BGTASK_INNER_EVENT = 222,
+    // report delay task perf sched
+    RES_TYPE_DELAY_TASK_PERF = 228,
     // last async resType
     ASYNC_RES_TYPE_LAST,
     // first sync resType
