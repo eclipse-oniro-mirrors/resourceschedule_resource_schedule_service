@@ -485,6 +485,8 @@ enum : uint32_t {
     RES_TYPE_TASK_DETECTION_RESULT = 234,
     // nweb create event for exact_preread
     RES_TYPE_NWEB_CREATE = 235,
+    // ANCO_SHOT for exact_preread
+    RES_TYPE_ANCO_EXACT_PREREAD = 236,
     // last async resType
     ASYNC_RES_TYPE_LAST,
     // first sync resType

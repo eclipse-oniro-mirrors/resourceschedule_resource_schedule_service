@@ -471,6 +471,15 @@ enum AncoConfig : int64_t {
 };
 
 /**
+* @brief Anco_Exact_Preread State
+*/
+enum AncoExactPrereadState : int64_t {
+    STATE_PREREAD_START = 0,
+    STATE_COLLECT_START = 1,
+    STATE_COLLECT_END = 2,
+};
+
+/**
 * @brief connection State
 */
 enum ConnectionObserverStatus : int64_t {
