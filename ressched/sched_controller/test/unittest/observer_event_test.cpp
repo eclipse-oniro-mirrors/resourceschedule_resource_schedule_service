@@ -1524,19 +1524,19 @@ HWTEST_F(ObserverEventTest, AppStartupSceneRec_002, testing::ext::TestSize.Level
     EXPECT_TRUE(observer != nullptr);
     observer->Init();
     nlohmann::json payload;
-    payload["uid"] = 1000;
+    payload["uid"] = "1000";
     payload["bundleName"] = "com.ohos.test";
-    observer->OnDispatchResource(ResourceSchedule::ResType::RES_TYPE_APP_ABIILITY_START,
+    observer->OnDispatchResource(ResourceSchedule::ResType::RES_TYPE_APP_ABILITY_START,
         ResourceSchedule::ResType::AppStartType::APP_COLD_START, payload);
     EXPECT_EQ(observer->appStartCount_, 1);
-    observer->OnDispatchResource(ResourceSchedule::ResType::RES_TYPE_APP_ABIILITY_START,
+    observer->OnDispatchResource(ResourceSchedule::ResType::RES_TYPE_APP_ABILITY_START,
         ResourceSchedule::ResType::AppStartType::APP_WARM_START, payload);
     EXPECT_EQ(observer->appStartCount_, 1);
     observer->OnDispatchResource(ResourceSchedule::ResType::RES_TYPE_APP_STATE_CHANGE,
         ResourceSchedule::ResType::AppStartType::APP_COLD_START, payload);
     EXPECT_EQ(observer->appStartCount_, 1);
-    observer->OnDispatchResource(ResourceSchedule::ResType::RES_TYPE_APP_ABIILITY_START,
-        ResourceSchedule::ResType::AppStartType::APP_COLD_START, nlohmann::json);
+    observer->OnDispatchResource(ResourceSchedule::ResType::RES_TYPE_APP_ABILITY_START,
+        ResourceSchedule::ResType::AppStartType::APP_COLD_START, nlohmann::json());
     EXPECT_EQ(observer->appStartCount_, 1);
     observer->Deinit();
     sleep(1);

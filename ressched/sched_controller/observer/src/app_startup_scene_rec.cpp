@@ -29,8 +29,8 @@ static const std::string PAYLOAD_UID = "uid";
 static const std::string PAYLOAD_BUNDLE_NAME = "bundleName";
 AppStartupSceneRec::AppStartupSceneRec()
 {
-    AddAcceptResType({
-        RESTYPE::RES_TYPE_APP_ABIILITY_START,
+    AddAcceptResTypes({
+        ResType::RES_TYPE_APP_ABILITY_START,
     });
 }
 AppStartupSceneRec::~AppStartupSceneRec()
@@ -65,15 +65,15 @@ std::shared_ptr<AppStartupSceneRec> AppStartupSceneRec::GetInstance()
 
 void AppStartupSceneRec::OnDispatchResource(uint32_t resType, int64_t value, const nlohmann::json& payload)
 {
-    if (resType != RESTYPE::RES_TYPE_APP_ABIILITY_START) {
+    if (resType != ResType::RES_TYPE_APP_ABILITY_START) {
         return;
     }
     if (value != ResType::AppStartType::APP_COLD_START) {
         RESSCHED_LOGD("AppStartupSceneRec not cold start, value = %{public}lld", (long long)value);
         return;
     }
-    if (!payload.contains(PAYLOAD_UID) || !payload.contains(PAYLOAD_UID).is_string() ||
-        !payload.contains(PAYLOAD_BUNDLE_NAME) || !payload.contains(PAYLOAD_BUNDLE_NAME).is_string()) {
+    if (!payload.contains(PAYLOAD_UID) || !payload[PAYLOAD_UID].is_string() ||
+        !payload.contains(PAYLOAD_BUNDLE_NAME) || !payload[PAYLOAD_BUNDLE_NAME].is_string()) {
         RESSCHED_LOGE("AppStartupSceneRec get invalid payload");
         return;
     }
@@ -90,7 +90,7 @@ void AppStartupSceneRec::RecordIsContinuousStartup(const std::string& uid, const
     auto tarDuration = std::chrono::duration_cast<std::chrono::microseconds>(tarEndTimePoint.time_since_epoch());
     int64_t curTime = tarDuration.count();
     std::lock_guard<ffrt::mutex> lock(mutex_);
-    if (ffrtQueue_ != nullptr) {
+    if (ffrtQueue_ == nullptr) {
         RESSCHED_LOGE("%{public}s ffrtQueue_ not inited", __func__);
         return;
     }
