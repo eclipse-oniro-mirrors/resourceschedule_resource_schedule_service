@@ -63,7 +63,7 @@ const static char* RES_SCHED_CG_EXT_SO = "libcgroup_sched_ext.z.so";
 
 void ObserverManager::Init()
 {
-    AppStartupSceneRec::GetInstance().Init();
+    AppStartupSceneRec::GetInstance()->Init();
     InitSysAbilityListener();
 }
 
@@ -75,7 +75,7 @@ void ObserverManager::Disable()
     DisableHiSysEventObserver();
 #endif
     DisableTelephonyObserver();
-    AppStartupSceneRec::GetInstance().Deinit();
+    AppStartupSceneRec::GetInstance()->Deinit();
     sysAbilityListener_ = nullptr;
 }
 

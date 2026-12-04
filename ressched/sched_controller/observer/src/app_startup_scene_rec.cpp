@@ -24,16 +24,25 @@ namespace ResourceSchedule {
 static const int32_t CONTINUOUS_START_TIME_OUT = 15 * 1000 * 1000;
 static const int32_t MAX_NO_REPEAT_APP_COUNT = 4;
 static const int32_t MAX_CONTINUOUS_START_NUM = 5;
-static const int32_t APP_START_UP = 0;
 static const std::string RUNNER_NAME = "AppStartupSceneRecQueue";
+static const std::string PAYLOAD_UID = "uid";
+static const std::string PAYLOAD_BUNDLE_NAME = "bundleName";
 AppStartupSceneRec::AppStartupSceneRec()
 {
+    AddAcceptResType({
+        RESTYPE::RES_TYPE_APP_ABIILITY_START,
+    });
 }
 AppStartupSceneRec::~AppStartupSceneRec()
 {
 }
 void AppStartupSceneRec::Init()
 {
+    std::lock_guard<ffrt::mutex> lock(mutex_);
+    if (ffrtQueue_ != nullptr) {
+        RESSCHED_LOGE("%{public}s already inited, skip", __func__);
+        return;
+    }
     ffrtQueue_ = std::make_shared<ffrt::queue>(RUNNER_NAME.c_str(),
         ffrt::queue_attr().qos(ffrt::qos_user_initiated));
 }
@@ -48,15 +57,31 @@ void AppStartupSceneRec::Deinit()
     startPkgs_.clear();
     startUidSet_.clear();
 }
-AppStartupSceneRec& AppStartupSceneRec::GetInstance()
+std::shared_ptr<AppStartupSceneRec> AppStartupSceneRec::GetInstance()
 {
-    static AppStartupSceneRec instance;
+    static std::shared_ptr<AppStartupSceneRec> instance = std::make_shared<AppStartupSceneRec>();
     return instance;
 }
 
-bool AppStartupSceneRec::IsAppStartUp(int32_t abilityState)
+void AppStartupSceneRec::OnDispatchResource(uint32_t resType, int64_t value, const nlohmann::json& payload)
 {
-    return abilityState == APP_START_UP;
+    if (resType != RESTYPE::RES_TYPE_APP_ABIILITY_START) {
+        return;
+    }
+    if (value != ResType::AppStartType::APP_COLD_START) {
+        RESSCHED_LOGD("AppStartupSceneRec not cold start, value = %{public}lld", (long long)value);
+        return;
+    }
+    if (!payload.contains(PAYLOAD_UID) || !payload.contains(PAYLOAD_UID).is_string() ||
+        !payload.contains(PAYLOAD_BUNDLE_NAME) || !payload.contains(PAYLOAD_BUNDLE_NAME).is_string()) {
+        RESSCHED_LOGE("AppStartupSceneRec get invalid payload");
+        return;
+    }
+    std::string uid = payload[PAYLOAD_UID].get<std::string>();
+    std::string bundleName = payload[PAYLOAD_BUNDLE_NAME].get<std::string>();
+    RESSCHED_LOGD("cold start, uid: %{public}s, bundleName: %{public}s",
+        uid.c_str(), bundleName.c_str());
+    RecordIsContinuousStartup(uid, bundleName);
 }
 
 void AppStartupSceneRec::RecordIsContinuousStartup(const std::string& uid, const std::string& bundleName)
@@ -65,6 +90,10 @@ void AppStartupSceneRec::RecordIsContinuousStartup(const std::string& uid, const
     auto tarDuration = std::chrono::duration_cast<std::chrono::microseconds>(tarEndTimePoint.time_since_epoch());
     int64_t curTime = tarDuration.count();
     std::lock_guard<ffrt::mutex> lock(mutex_);
+    if (ffrtQueue_ != nullptr) {
+        RESSCHED_LOGE("%{public}s ffrtQueue_ not inited", __func__);
+        return;
+    }
     if (exitContinuousStartupTask != nullptr) {
         ffrtQueue_->cancel(exitContinuousStartupTask);
         exitContinuousStartupTask = nullptr;

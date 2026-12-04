@@ -15,7 +15,6 @@
 
 #include "app_state_observer.h"
 
-#include "app_startup_scene_rec.h"
 #include "res_sched_log.h"
 #include "res_sched_mgr.h"
 #include "res_type.h"
@@ -104,11 +103,6 @@ void RmsApplicationStateObserver::OnAbilityStateChanged(const AbilityStateData &
 
     ResSchedMgr::GetInstance().ReportData(ResType::RES_TYPE_ABILITY_STATE_CHANGE,
         abilityState, payload);
-    if (AppStartupSceneRec::GetInstance().IsAppStartUp(abilityState)) {
-        ffrt::submit([uid, bundleName]() {
-            AppStartupSceneRec::GetInstance().RecordIsContinuousStartup(uid, bundleName);
-        });
-    }
 }
 
 void RmsApplicationStateObserver::OnExtensionStateChanged(const AbilityStateData &abilityStateData)
