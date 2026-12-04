@@ -28,12 +28,12 @@ namespace OHOS {
 namespace ResourceSchedule {
 class AppStartupSceneRec : public SceneRecognizerBase {
 public:
-    static std::make_shared<AppStartupSceneRec> GetInstance();
+    static std::shared_ptr<AppStartupSceneRec> GetInstance();
     void Init();
     void Deinit();
     void RecordIsContinuousStartup(const std::string& uid, const std::string& bundleName);
     void OnDispatchResource(uint32_t resType, int64_t value, const nlohmann::json& payload) override;
-    
+
     AppStartupSceneRec();
     ~AppStartupSceneRec();
 private:
