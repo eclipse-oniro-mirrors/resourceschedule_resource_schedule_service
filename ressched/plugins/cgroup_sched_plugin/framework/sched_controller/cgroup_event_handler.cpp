@@ -1446,7 +1446,7 @@ bool CgroupEventHandler::GetProcInfoByPayload(int32_t &uid, int32_t &pid, std::s
     }
 
     if (!ParsePayload(uid, pid, payload)) {
-        CGS_LOGW("%{public}s : uid or pid invalid, uid: %{public}d, pid: %{public}d!",
+        CGS_LOGD("%{public}s : uid or pid invalid, uid: %{public}d, pid: %{public}d!",
             __func__, uid, pid);
         return false;
     }

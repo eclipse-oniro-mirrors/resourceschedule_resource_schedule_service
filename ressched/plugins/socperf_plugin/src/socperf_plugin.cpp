@@ -1686,7 +1686,7 @@ bool SocPerfPlugin::HandleBatteryStatusChange(const std::shared_ptr<ResData>& da
 {
     bool ret = false;
     if (data == nullptr || socperfBatteryConfig_.empty()) {
-        SOC_PERF_LOGE("SocPerfPlugin: socperf->HandleBatteryStatusChange invalid data");
+        SOC_PERF_LOGD("SocPerfPlugin: socperf->HandleBatteryStatusChange invalid data");
         return ret;
     }
     if (data->payload == nullptr || !data->payload.contains(COMMON_EVENT_CHARGE_STATE) ||
