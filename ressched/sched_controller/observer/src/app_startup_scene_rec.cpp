@@ -15,6 +15,7 @@
 
 #include "app_startup_scene_rec.h"
 
+#include "res_sched_json_util.h"
 #include "res_sched_log.h"
 #include "res_sched_mgr.h"
 #include "res_type.h"
@@ -40,7 +41,7 @@ void AppStartupSceneRec::Init()
 {
     std::lock_guard<ffrt::mutex> lock(mutex_);
     if (ffrtQueue_ != nullptr) {
-        RESSCHED_LOGE("%{public}s already inited, skip", __func__);
+        RESSCHED_LOGW("%{public}s already inited, skip", __func__);
         return;
     }
     ffrtQueue_ = std::make_shared<ffrt::queue>(RUNNER_NAME.c_str(),
@@ -72,13 +73,13 @@ void AppStartupSceneRec::OnDispatchResource(uint32_t resType, int64_t value, con
         RESSCHED_LOGD("AppStartupSceneRec not cold start, value = %{public}lld", (long long)value);
         return;
     }
-    if (!payload.contains(PAYLOAD_UID) || !payload[PAYLOAD_UID].is_string() ||
-        !payload.contains(PAYLOAD_BUNDLE_NAME) || !payload[PAYLOAD_BUNDLE_NAME].is_string()) {
+    std::string uid;
+    std::string bundleName;
+    if (!ResCommonUtil::ParseStringParameterFromJson(PAYLOAD_UID, uid, payload) ||
+        !ResCommonUtil::ParseStringParameterFromJson(PAYLOAD_BUNDLE_NAME, bundleName, payload)) {
         RESSCHED_LOGE("AppStartupSceneRec get invalid payload");
         return;
     }
-    std::string uid = payload[PAYLOAD_UID].get<std::string>();
-    std::string bundleName = payload[PAYLOAD_BUNDLE_NAME].get<std::string>();
     RESSCHED_LOGD("cold start, uid: %{public}s, bundleName: %{public}s",
         uid.c_str(), bundleName.c_str());
     RecordIsContinuousStartup(uid, bundleName);
