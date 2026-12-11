@@ -114,12 +114,6 @@ void ResSchedClient::ReportData(uint32_t resType, int64_t value,
     rss_->ReportData(resType, value, payload.dump(-1, ' ', false, nlohmann::detail::error_handler_t::replace));
 }
 
-int32_t ResSchedClient::ReportSyncEvent(const uint32_t resType, const int64_t value, const nlohmann::json& payload,
-    nlohmann::json& reply)
-{
-    return ResSchedJsonClient::GetInstance().ReportSyncEvent(resType, value, payload, reply);
-}
-
 static int32_t ReportMutexBeforeStartEvent(const uint32_t resType, const int64_t value,
     const nlohmann::json& payload, nlohmann::json& reply, sptr<IResSchedService>& proxy)
 {

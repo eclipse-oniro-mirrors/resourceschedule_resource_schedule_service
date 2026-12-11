@@ -33,7 +33,6 @@
 #include "res_sched_event_listener.h"               // for ResSchedEvenetListener
 #include "res_sched_event_listener_stub.h"          // for ResSchedEvenetListenerStub
 #include "res_type.h"                               // for ResType
-#include "nlohmann/json.hpp"
 
 namespace OHOS {
 namespace ResourceSchedule {
@@ -68,19 +67,6 @@ public:
      * @param mapPayload Indicates the context info of the resource type event.
      */
     void ReportData(uint32_t resType, int64_t value, const std::unordered_map<std::string, std::string>& mapPayload);
-
-    /**
-     * @brief Report the synchronization event to the resource schedule service.
-     *
-     * @deprecated Deprecated. Use ResSchedJsonClient::GetInstance().ReportSyncEvent instead.
-     *             This overload will be removed after all callers have been migrated.
-     * @param resType Indicates the resource type, all of the type have listed in res_type.h.
-     * @param value Indicates the value of the resource type, defined by the developers.
-     * @param payload Indicates the context info of the resource type event.
-     * @param reply Indicates the return value of service processing.
-     */
-    int32_t ReportSyncEvent(const uint32_t resType, const int64_t value, const nlohmann::json& payload,
-        nlohmann::json& reply);
 
     /**
      * @brief Report the synchronization event to the resource schedule service.

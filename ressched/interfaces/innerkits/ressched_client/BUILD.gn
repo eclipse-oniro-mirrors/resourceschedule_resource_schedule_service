@@ -158,10 +158,10 @@ ohos_shared_library("ressched_client") {
     "hitrace:hitrace_meter",
     "samgr:samgr_proxy",
     "hisysevent:libhisysevent",
+    "json:nlohmann_json_static",
   ]
 
   public_external_deps = [
-    "json:nlohmann_json_static",
     "ipc:ipc_core",
     "ipc:ipc_single",
   ]
