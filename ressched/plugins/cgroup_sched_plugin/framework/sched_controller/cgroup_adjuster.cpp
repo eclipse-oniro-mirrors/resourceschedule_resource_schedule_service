@@ -69,10 +69,18 @@ void CgroupAdjuster::AdjustForkProcessGroup(Application &app, ProcessRecord &pr)
     }
     fdsan_exchange_owner_tag(fd, COMMON_CGROUP_FDSAN_TAG, SCHEDULE_CGROUP_FDSAN_TAG);
     char fileContent[MAX_SIZE] = {0};
-    int rd = read(fd, fileContent, sizeof(fileContent));
+    int rd = read(fd, fileContent, sizeof(fileContent) - 1);
     if (rd < 0) {
         CGS_LOGE("%{public}s Read File Error, error is %{public}s.",
             __func__, strerror(errno));
+        fdsan_close_with_tag(fd, SCHEDULE_CGROUP_FDSAN_TAG);
+        return;
+    }
+    if (rd >= static_cast<int>(sizeof(fileContent) - 1)) {
+        CGS_LOGE("%{public}s Read File Error, file content size exceeds buffer limit, bundleName = %{public}s.",
+            __func__, app.GetName().c_str());
+        fdsan_close_with_tag(fd, SCHEDULE_CGROUP_FDSAN_TAG);
+        return;
     }
     const char *flag = "\n";
     char *line = strtok(fileContent, flag);
