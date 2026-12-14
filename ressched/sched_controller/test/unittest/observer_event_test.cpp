@@ -36,6 +36,7 @@
 #include "window_state_observer.h"
 #include "app_startup_scene_rec.h"
 
+#include "res_type.h"
 #include "res_sched_mgr.h"
 #include "display_power_event_observer.h"
 #include "display_manager.h"
@@ -1288,7 +1289,7 @@ HWTEST_F(ObserverEventTest, RmsApplicationStateObserver_002, testing::ext::TestS
 {
     auto observer = std::make_shared<RmsApplicationStateObserver>();
     EXPECT_TRUE(observer != nullptr);
-    AppStartupSceneRec::GetInstance().Init();
+    AppStartupSceneRec::GetInstance()->Init();
  
     AppExecFwk::AbilityStateData data;
     data.moduleName = "entry";
@@ -1505,13 +1506,14 @@ HWTEST_F(ObserverEventTest, AppStartupSceneRec_001, testing::ext::TestSize.Level
     EXPECT_TRUE(observer != nullptr);
     observer->Init();
     observer->RecordIsContinuousStartup("01", "TEST");
+    observer->Deinit();
     sleep(1);
     SUCCEED();
 }
 
 /**
  * @tc.name: AppStartupSceneRec_002
- * @tc.desc: test for IsAppStartUp
+ * @tc.desc: test for OnDispatchResource
  * @tc.type: FUNC
  * @tc.require:
  * @tc.desc:
@@ -1521,8 +1523,23 @@ HWTEST_F(ObserverEventTest, AppStartupSceneRec_002, testing::ext::TestSize.Level
     auto observer = std::make_shared<AppStartupSceneRec>();
     EXPECT_TRUE(observer != nullptr);
     observer->Init();
-    EXPECT_TRUE(observer->IsAppStartUp(0));
-    EXPECT_FALSE(observer->IsAppStartUp(1));
+    nlohmann::json payload;
+    payload["uid"] = "1000";
+    payload["bundleName"] = "com.ohos.test";
+    observer->OnDispatchResource(ResourceSchedule::ResType::RES_TYPE_APP_ABILITY_START,
+        ResourceSchedule::ResType::AppStartType::APP_COLD_START, payload);
+    EXPECT_EQ(observer->appStartCount_, 1);
+    observer->OnDispatchResource(ResourceSchedule::ResType::RES_TYPE_APP_ABILITY_START,
+        ResourceSchedule::ResType::AppStartType::APP_WARM_START, payload);
+    EXPECT_EQ(observer->appStartCount_, 1);
+    observer->OnDispatchResource(ResourceSchedule::ResType::RES_TYPE_APP_STATE_CHANGE,
+        ResourceSchedule::ResType::AppStartType::APP_COLD_START, payload);
+    EXPECT_EQ(observer->appStartCount_, 1);
+    observer->OnDispatchResource(ResourceSchedule::ResType::RES_TYPE_APP_ABILITY_START,
+        ResourceSchedule::ResType::AppStartType::APP_COLD_START, nlohmann::json());
+    EXPECT_EQ(observer->appStartCount_, 1);
+    observer->Deinit();
+    sleep(1);
     SUCCEED();
 }
 

@@ -23,18 +23,20 @@
 #include <atomic>
 #include "ffrt.h"
 #include "nlohmann/json.hpp"
+#include "scene_recognizer_base.h"
 namespace OHOS {
 namespace ResourceSchedule {
-class AppStartupSceneRec {
+class AppStartupSceneRec : public SceneRecognizerBase {
 public:
-    static AppStartupSceneRec &GetInstance();
+    static std::shared_ptr<AppStartupSceneRec> GetInstance();
     void Init();
     void Deinit();
     void RecordIsContinuousStartup(const std::string& uid, const std::string& bundleName);
-    bool IsAppStartUp(int32_t abilityState);
-private:
+    void OnDispatchResource(uint32_t resType, int64_t value, const nlohmann::json& payload) override;
+
     AppStartupSceneRec();
     ~AppStartupSceneRec();
+private:
     void CleanRecordSceneData();
     void UpdateAppStartupNum(const std::string uid, const int64_t curTime, const std::string bundleName);
     bool IsContinuousStartup();

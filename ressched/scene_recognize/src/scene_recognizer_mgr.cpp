@@ -13,6 +13,7 @@
  * limitations under the License.
  */
 
+#include "app_startup_scene_rec.h"
 #include "background_sensitive_task_overlapping_scene_recognizer.h"
 #include "continuous_app_install_recognizer.h"
 #include "slide_recognizer_proxy.h"
@@ -32,6 +33,7 @@ SceneRecognizerMgr::SceneRecognizerMgr()
         { RecognizeType::BACKGROUND_SENSITIVE_TASK_OVERLAPPING_SCENE_RECOGNIZER,
             std::make_shared<BackgroundSensitiveTaskOverlappingSceneRecognizer>() },
         { RecognizeType::SLIDE_RECOGNIZER, std::make_shared<SlideRecognizerProxy>()},
+        { RecognizeType::APP_STARTUP_SCENE_RECOGNIZER, AppStartupSceneRec::GetInstance()},
         };
     ffrtQueue_ = std::make_shared<ffrt::queue>("scene_recognizers_queue",
         ffrt::queue_attr().qos(ffrt::qos_user_interactive));

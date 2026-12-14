@@ -24,7 +24,8 @@ ohos_unittest("event_controller_test") {
   include_dirs = [
     "${ressched_common}/include",
     "${ressched_interfaces}/innerkits/ressched_client/include",
-    "${ressched_sched_controller}/observer/include"
+    "${ressched_sched_controller}/observer/include",
+    "${resourceschedule_path}/resource_schedule_service/ressched/scene_recognize/include",
   ]
 
   sources = [
