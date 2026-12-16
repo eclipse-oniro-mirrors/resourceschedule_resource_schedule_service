@@ -1229,6 +1229,8 @@ HWTEST_F(ObserverEventTest, ObserverManagerTest_001, testing::ext::TestSize.Leve
     auto instance = ObserverManager::GetInstance();
     EXPECT_NE(instance, nullptr);
     if (instance) {
+        instance->InitSysAbilityListener();
+        ASSERT_NE(instance->sysAbilityListener_, nullptr);
         instance->sysAbilityListener_->OnAddSystemAbility(APP_MGR_SERVICE_ID, 0);
         instance->sysAbilityListener_->OnAddSystemAbility(SUBSYS_ACCOUNT_SYS_ABILITY_ID_BEGIN, 0);
         instance->sysAbilityListener_->OnAddSystemAbility(WINDOW_MANAGER_SERVICE_ID, 0);
