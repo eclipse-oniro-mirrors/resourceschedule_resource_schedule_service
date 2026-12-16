@@ -189,7 +189,7 @@ HWTEST_F(EventControllerTest, connectivityChange_00106, testing::ext::TestSize.L
 {
     EventController::GetInstance().Init();
     SUCCEED();
-    EXPECT_NE(EventController::GetInstance().sysAbilityListener_, nullptr);
+    ASSERT_NE(EventController::GetInstance().sysAbilityListener_, nullptr);
     int32_t systemAbilityId = 0;
     std::string deviceId;
     EventController::GetInstance().sysAbilityListener_->OnAddSystemAbility(systemAbilityId, deviceId);
