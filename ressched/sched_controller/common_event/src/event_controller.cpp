@@ -254,7 +254,6 @@ void EventController::SystemAbilityStatusChangeListener::OnAddSystemAbility(
     matchingSkills.AddEvent(DATA_SHARE_READY);
     matchingSkills.AddEvent(COMMON_EVENT_CAMERA_STATUS);
     matchingSkills.AddEvent(COMMON_EVENT_CLONE);
-    matchingSkills.AddEvent(COMMON_EVENT_GAME_STATUS);
     matchingSkills.AddEvent(CONFIG_UPDATED_ACTION);
     matchingSkills.AddEvent(COMMON_EVENT_USER_SLEEP_STATE_CHANGED);
     matchingSkills.AddEvent(COMMON_EVENT_AUDIO_FOCUS_CHANGE);
@@ -264,9 +263,21 @@ void EventController::SystemAbilityStatusChangeListener::OnAddSystemAbility(
     lock_guard<mutex> autolock(subscriberMutex_);
     subscriber_ = std::make_shared<EventController>(subscriberInfo);
     SubscribeCommonEvent(subscriber_);
+    SubscribeGameStatusCommonEvent();
     SubscribeLockScreenCommonEvent();
     SubscribeCloneStateCommonEvent();
     SubscribeMediaCtrlCommonEvent();
+}
+
+void EventController::SystemAbilityStatusChangeListener::SubscribeGameStatusCommonEvent()
+{
+    MatchingSkills gameStatusSkills;
+    gameStatusSkills.AddEvent(COMMON_EVENT_GAME_STATUS);
+    CommonEventSubscribeInfo subscriberInfo(gameStatusSkills);
+    int32_t gameServiceUid = 7011; // uid of gameservice_server
+    subscriberInfo.SetPublisherUid(gameServiceUid);
+    gameStatusSubscriber_ = std::make_shared<EventController>(subscriberInfo);
+    SubscribeCommonEvent(gameStatusSubscriber_);
 }
 
 void EventController::SystemAbilityStatusChangeListener::SubscribeLockScreenCommonEvent()
@@ -652,6 +663,10 @@ void EventController::SystemAbilityStatusChangeListener::Stop()
     if (subscriber_ != nullptr) {
         CommonEventManager::UnSubscribeCommonEvent(subscriber_);
         subscriber_ = nullptr;
+    }
+    if (gameStatusSubscriber_ != nullptr) {
+        CommonEventManager::UnSubscribeCommonEvent(gameStatusSubscriber_);
+        gameStatusSubscriber_ = nullptr;
     }
     if (lockScreenSubscriber_ != nullptr) {
         CommonEventManager::UnSubscribeCommonEvent(lockScreenSubscriber_);
