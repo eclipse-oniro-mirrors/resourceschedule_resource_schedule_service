@@ -64,6 +64,7 @@ enum EventType : uint32_t {
     EVENT_GC_STATE = 25,
     EVENT_BOTTOMN_APPS_NOTIFICATION = 26,
     EVENT_MIDNIGHT_CLEAN = 27,
+    EVENT_TYPE_DEEP_IDLE_MODE = 28,
     EVENT_END,
 };
 
@@ -1175,6 +1176,22 @@ enum TaskDetectionResultType : int64_t {
     NL_DATA_TRANSFER_CHANGE,
     SCREEN_RESULT_REPORT,
     PERCEPTION_RESULT_REPORT,
+};
+
+/**
+ * @brief Deep idle task state, value of RES_TYPE_DEEP_IDLE_TASK
+ */
+enum DeepIdleTaskStatus : int64_t {
+    DEEP_IDLE_TASK_START = 0,
+    DEEP_IDLE_TASK_STOP = 1,
+};
+
+/**
+ * @brief Deep idle mode event value, value of EVENT_TYPE_DEEP_IDLE_MODE
+ */
+enum DeepIdleModeEventStatus : uint32_t {
+    DEEP_IDLE_MODE_ENTER = 0,
+    DEEP_IDLE_MODE_EXIT = 1,
 };
 } // namespace ResType
 } // namespace ResourceSchedule

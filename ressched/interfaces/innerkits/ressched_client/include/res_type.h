@@ -487,6 +487,8 @@ enum : uint32_t {
     RES_TYPE_NWEB_CREATE = 235,
     // ANCO_SHOT for exact_preread
     RES_TYPE_ANCO_EXACT_PREREAD = 236,
+    // report deep idle task start/stop, value 0: start, value 1: stop
+    RES_TYPE_DEEP_IDLE_TASK = 237,
     // last async resType
     ASYNC_RES_TYPE_LAST,
     // first sync resType
