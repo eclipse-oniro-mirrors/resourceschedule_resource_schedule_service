@@ -59,6 +59,7 @@ static const char* COMMON_EVENT_CHARGE_STATE = "chargeState";
 static const char* EVENT_INFO_TYPE = "type";
 static const char* EVENT_INFO_SUBTYPE = "subtype";
 static const char* COMMON_EVENT_USER_SLEEP_STATE_CHANGED = "common.event.USER_NOT_CARE_CHARGE_SLEEP";
+static const char* PERCEIVE_SMART_POWER_SCENARIO = "ohos.permission.PERCEIVE_SMART_POWER_SCENARIO";
 static const char* COMMON_EVENT_AUDIO_FOCUS_CHANGE = "usual.event.AUDIO_FOCUS_CHANGE_EVENT";
 static const char* COMMON_EVENT_CLONE_STATE = "usual.event.clone.CommonEventCloneState";
 
@@ -255,7 +256,6 @@ void EventController::SystemAbilityStatusChangeListener::OnAddSystemAbility(
     matchingSkills.AddEvent(COMMON_EVENT_CAMERA_STATUS);
     matchingSkills.AddEvent(COMMON_EVENT_CLONE);
     matchingSkills.AddEvent(CONFIG_UPDATED_ACTION);
-    matchingSkills.AddEvent(COMMON_EVENT_USER_SLEEP_STATE_CHANGED);
     matchingSkills.AddEvent(COMMON_EVENT_AUDIO_FOCUS_CHANGE);
     matchingSkills.AddEvent(COMMON_EVENT_NEARLINK_HOST_STATE_UPDATE);
     AddBatteryCommonEvent(matchingSkills);
@@ -267,6 +267,17 @@ void EventController::SystemAbilityStatusChangeListener::OnAddSystemAbility(
     SubscribeLockScreenCommonEvent();
     SubscribeCloneStateCommonEvent();
     SubscribeMediaCtrlCommonEvent();
+    SubscribeUserSleepCommonEvent();
+}
+
+void EventController::SystemAbilityStatusChangeListener::SubscribeUserSleepCommonEvent()
+{
+    MatchingSkills userSleepSkills;
+    userSleepSkills.AddEvent(COMMON_EVENT_USER_SLEEP_STATE_CHANGED);
+    CommonEventSubscribeInfo subscriberInfo(userSleepSkills);
+    subscriberInfo.SetPermission(PERCEIVE_SMART_POWER_SCENARIO);
+    userSleepSubscriber_ = std::make_shared<EventController>(subscriberInfo);
+    SubscribeCommonEvent(userSleepSubscriber_);
 }
 
 void EventController::SystemAbilityStatusChangeListener::SubscribeGameStatusCommonEvent()
@@ -655,6 +666,7 @@ void EventController::SystemAbilityStatusChangeListener::OnRemoveSystemAbility(
     lockScreenSubscriber_ = nullptr;
     cloneStateSubscriber_ = nullptr;
     mediaCtrlSubscriber_ = nullptr;
+    userSleepSubscriber_ = nullptr;
 }
 
 void EventController::SystemAbilityStatusChangeListener::Stop()
@@ -679,6 +691,10 @@ void EventController::SystemAbilityStatusChangeListener::Stop()
     if (mediaCtrlSubscriber_ != nullptr) {
         CommonEventManager::UnSubscribeCommonEvent(mediaCtrlSubscriber_);
         mediaCtrlSubscriber_ = nullptr;
+    }
+    if (userSleepSubscriber_ != nullptr) {
+        CommonEventManager::UnSubscribeCommonEvent(userSleepSubscriber_);
+        userSleepSubscriber_ = nullptr;
     }
     RESSCHED_LOGI("unsubscribe all common event.");
 }

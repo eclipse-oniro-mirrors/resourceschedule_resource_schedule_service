@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022 Huawei Device Co., Ltd.
+ * Copyright (c) 2022-2026 Huawei Device Co., Ltd.
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
@@ -68,11 +68,13 @@ private:
     void SubscribeLockScreenCommonEvent();
     void SubscribeCloneStateCommonEvent();
     void SubscribeMediaCtrlCommonEvent();
+    void SubscribeUserSleepCommonEvent();
     std::shared_ptr<EventController> subscriber_ = nullptr;
     std::shared_ptr<EventController> gameStatusSubscriber_ = nullptr;
     std::shared_ptr<EventController> lockScreenSubscriber_ = nullptr;
     std::shared_ptr<EventController> cloneStateSubscriber_ = nullptr;
     std::shared_ptr<EventController> mediaCtrlSubscriber_ = nullptr;
+    std::shared_ptr<EventController> userSleepSubscriber_ = nullptr;
     std::mutex subscriberMutex_;
 };
 
