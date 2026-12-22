@@ -1177,6 +1177,22 @@ enum TaskDetectionResultType : int64_t {
     SCREEN_RESULT_REPORT,
     PERCEPTION_RESULT_REPORT,
 };
+
+/**
+ * @brief Deep idle work state, value of RES_TYPE_DEEP_IDLE_WORK
+ */
+enum DeepIdleWorkStatus : int64_t {
+    DEEP_IDLE_WORK_START = 0,
+    DEEP_IDLE_WORK_STOP = 1,
+};
+
+/**
+ * @brief Deep idle window event value, value of EVENT_TYPE_DEEP_IDLE_WORK
+ */
+enum DeepIdleWorkEventStatus : uint32_t {
+    DEEP_IDLE_EVENT_ENTER = 0,
+    DEEP_IDLE_EVENT_EXIT = 1,
+};
 } // namespace ResType
 } // namespace ResourceSchedule
 } // namespace OHOS
