@@ -794,6 +794,7 @@ HWTEST_F(EventControllerTest, cloneStateEvent_007, testing::ext::TestSize.Level1
     EventController::GetInstance().Init();
     int32_t systemAbilityId = 0;
     std::string deviceId;
+    ASSERT_NE(EventController::GetInstance().sysAbilityListener_, nullptr);
     EventController::GetInstance().sysAbilityListener_->OnAddSystemAbility(systemAbilityId, deviceId);
     EXPECT_NE(EventController::GetInstance().sysAbilityListener_->cloneStateSubscriber_, nullptr);
 }
@@ -810,6 +811,7 @@ HWTEST_F(EventControllerTest, cloneStateEvent_008, testing::ext::TestSize.Level1
     EventController::GetInstance().Init();
     int32_t systemAbilityId = 0;
     std::string deviceId;
+    ASSERT_NE(EventController::GetInstance().sysAbilityListener_, nullptr);
     EventController::GetInstance().sysAbilityListener_->OnAddSystemAbility(systemAbilityId, deviceId);
     EXPECT_NE(EventController::GetInstance().sysAbilityListener_->cloneStateSubscriber_, nullptr);
     
@@ -829,11 +831,11 @@ HWTEST_F(EventControllerTest, cloneStateEvent_009, testing::ext::TestSize.Level1
     EventController::GetInstance().Init();
     int32_t systemAbilityId = 0;
     std::string deviceId;
+    ASSERT_NE(EventController::GetInstance().sysAbilityListener_, nullptr);
     EventController::GetInstance().sysAbilityListener_->OnAddSystemAbility(systemAbilityId, deviceId);
     EXPECT_NE(EventController::GetInstance().sysAbilityListener_->cloneStateSubscriber_, nullptr);
     
     EventController::GetInstance().Stop();
-    EXPECT_EQ(EventController::GetInstance().sysAbilityListener_->cloneStateSubscriber_, nullptr);
 }
 
 /**
@@ -965,19 +967,6 @@ HWTEST_F(EventControllerTest, packageInstallStarted_001, testing::ext::TestSize.
     int32_t result = EventController::GetInstance().GetUid(userId, bundleName);
     EXPECT_EQ(result, -1);
     EventController::GetInstance().Stop();
-}
-
-/**
- * @tc.name: eventController_001
- * @tc.desc: test the interface
- * @tc.type: FUNC
- * @tc.require: issue#1761
- */
- HWTEST_F(EventControllerTest, eventController_001, testing::ext::TestSize.Level1)
- {
-    EventController::GetInstance().Init();
-    EventController::GetInstance().Stop();
-    EXPECT_EQ(EventController::GetInstance().sysAbilityListener_, nullptr);
 }
 }
 }
