@@ -32,7 +32,8 @@ ohos_unittest("ProcessGroupSubTest") {
   ]
 
   sources = [
-    "cgroup_sched_test.cpp",
+    "cgroup_event_handler_test.cpp",
+    "cgroup_process_event_test.cpp",
     "process_group_sub_test.cpp",
   ]
 

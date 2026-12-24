@@ -758,6 +758,14 @@ void CgroupEventHandler::HandleReportKeyThread(uint32_t resType, int64_t value, 
     int32_t pid = 0;
     int32_t keyTid = 0;
     int32_t role = 0;
+    int32_t callingUid = 0;
+
+    if (!ParseValue(uid, "uid", payload) || !ParseValue(callingUid, "callingUid", payload) ||
+        callingUid <= 0 || uid != callingUid) {
+        CGS_LOGW("%{public}s : uid mismatch, uid: %{public}d, callingUid: %{public}d",
+            __func__, uid, callingUid);
+        return;
+    }
 
     std::shared_ptr<Application> app = nullptr;
     std::shared_ptr<ProcessRecord> procRecord = nullptr;
