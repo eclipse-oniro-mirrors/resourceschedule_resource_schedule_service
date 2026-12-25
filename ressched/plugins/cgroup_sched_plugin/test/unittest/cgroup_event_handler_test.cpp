@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 #include <iostream>
 #include <memory>
+#include "cgroup_sched_test.h"
 #include "res_type.h"
 #include "cgroup_event_handler.h"
 #include "sched_controller.h"
@@ -25,6 +26,7 @@
 #include "ability_info.h"
 #include "background_mode.h"
 #include "appmgr/app_mgr_constants.h"
+#include "ressched_utils.h"
 
 using namespace testing::ext;
 using namespace OHOS::ResourceSchedule::CgroupSetting;
@@ -32,18 +34,88 @@ using namespace OHOS::ResourceSchedule::CgroupSetting;
 namespace OHOS {
 namespace ResourceSchedule {
 namespace {
-    constexpr int32_t INVALID_EXTENSION_TYPE = -1;
-}
-namespace CgroupSetting {
-class CGroupSchedTest : public testing::Test {
-public:
-    std::shared_ptr<Supervisor> supervisor_;
-    static void SetUpTestCase(void);
-    static void TearDownTestCase(void);
-    void SetUp();
-    void TearDown();
-};
+    // record of the last DeliverResourceExt forwarding behavior
+    struct DeliverCallRecord {
+        int32_t callCount = 0;
+        uint32_t resType = 0;
+        int64_t value = 0;
+        nlohmann::json payload;
+        nlohmann::json* reply = nullptr;
+    };
 
+    DeliverCallRecord g_deliverCall;
+
+    // fake impl of DeliverResourceExtFunc: echoes resType/value/payload into reply
+    // and records the call into g_deliverCall
+    void FakeDeliverResourceExt(uint32_t resType, int64_t value, const nlohmann::json& payload,
+        nlohmann::json* reply)
+    {
+        g_deliverCall.callCount++;
+        g_deliverCall.resType = resType;
+        g_deliverCall.value = value;
+        g_deliverCall.payload = payload;
+        g_deliverCall.reply = reply;
+        if (reply != nullptr) {
+            (*reply)["resType"] = resType;
+            (*reply)["value"] = value;
+            (*reply)["payload"] = payload;
+        }
+    }
+
+    // RAII guard: installs injected deliverResourceExtFunc_ and resets g_deliverCall on
+    // construction, restores the original pointer on destruction (even if ASSERT returns early)
+    class ScopedDeliverFunc {
+    public:
+        explicit ScopedDeliverFunc(DeliverResourceExtFunc func = &FakeDeliverResourceExt)
+        {
+            originFunc_ = ResSchedUtils::GetInstance().deliverResourceExtFunc_;
+            ResSchedUtils::GetInstance().deliverResourceExtFunc_ = func;
+            g_deliverCall = DeliverCallRecord();
+        }
+
+        ~ScopedDeliverFunc()
+        {
+            ResSchedUtils::GetInstance().deliverResourceExtFunc_ = originFunc_;
+        }
+
+    private:
+        DeliverResourceExtFunc originFunc_ = nullptr;
+    };
+
+    // counts ReportSysEvent invocations so tests can verify whether a state
+    // transition actually reported a system event
+    int32_t g_reportCallCount = 0;
+
+    void FakeReportSysEvent(Application &app, ProcessRecord &pr, uint32_t resType, int32_t state)
+    {
+        (void)app;
+        (void)pr;
+        (void)resType;
+        (void)state;
+        g_reportCallCount++;
+    }
+
+    // RAII guard: installs injected reportSysEventFunc_ and resets g_reportCallCount on
+    // construction, restores the original pointer on destruction
+    class ScopedReportFunc {
+    public:
+        explicit ScopedReportFunc(ReportSysEventFunc func = &FakeReportSysEvent)
+        {
+            originFunc_ = ResSchedUtils::GetInstance().reportSysEventFunc_;
+            ResSchedUtils::GetInstance().reportSysEventFunc_ = func;
+            g_reportCallCount = 0;
+        }
+
+        ~ScopedReportFunc()
+        {
+            ResSchedUtils::GetInstance().reportSysEventFunc_ = originFunc_;
+        }
+
+    private:
+        ReportSysEventFunc originFunc_ = nullptr;
+    };
+} // namespace
+namespace CgroupSetting {
 void CGroupSchedTest::SetUpTestCase(void)
 {
 }
@@ -474,18 +546,20 @@ HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_012, Function | Med
     auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
     cgroupEventHandler->SetSupervisor(supervisor_);
     EXPECT_TRUE(cgroupEventHandler->supervisor_ != nullptr);
-    nlohmann::json payload =
-        nlohmann::json::parse("{\"uid\": \"1111\", \"pid\": \"1112\", \"tid\": \"1113\", \"role\": \"1114\"}");
+    nlohmann::json payload = nlohmann::json::parse(
+        "{\"uid\": \"1111\", \"callingUid\": \"1111\", \"pid\": \"1112\", \"tid\": \"1113\", \"role\": \"1114\"}");
     auto app = cgroupEventHandler->supervisor_->GetAppRecordNonNull(1111);
     EXPECT_TRUE(app != nullptr);
     auto proc = app->GetProcessRecordNonNull(1112);
     EXPECT_TRUE(proc != nullptr);
     cgroupEventHandler->HandleReportKeyThread(1, 1, payload);
 
-    payload = nlohmann::json::parse("{\"uid\": \"1111\", \"pid\": \"1112\", \"role\": \"1114\"}");
+    payload = nlohmann::json::parse(
+        "{\"uid\": \"1111\", \"callingUid\": \"1111\", \"pid\": \"1112\", \"role\": \"1114\"}");
     cgroupEventHandler->HandleReportKeyThread(1, 1, payload);
 
-    payload = nlohmann::json::parse("{\"uid\": \"1111\", \"pid\": \"1112\", \"tid\": \"1113\"}");
+    payload = nlohmann::json::parse(
+        "{\"uid\": \"1111\", \"callingUid\": \"1111\", \"pid\": \"1112\", \"tid\": \"1113\"}");
     cgroupEventHandler->HandleReportKeyThread(1, 1, payload);
 }
 
@@ -518,19 +592,49 @@ HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_014, Function | Med
     auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
     cgroupEventHandler->SetSupervisor(supervisor_);
     EXPECT_TRUE(cgroupEventHandler->supervisor_ != nullptr);
-    const string payloadStr = "{\"uid\": \"1111\", \"pid\": \"1112\", \"tid\": \"1112\", \"role\": \"2\"}";
+    const string payloadStr = "{\"uid\": \"1111\", \"callingUid\": \"1111\", \"pid\": \"1112\", "
+        "\"tid\": \"1112\", \"role\": \"2\"}";
     nlohmann::json payload = nlohmann::json::parse(payloadStr);
     cgroupEventHandler->HandleReportKeyThread(ResType::RES_TYPE_REPORT_KEY_THREAD, 0, payload);
     cgroupEventHandler->HandleReportKeyThread(ResType::RES_TYPE_REPORT_KEY_THREAD, 1, payload);
 
-    payload = nlohmann::json::parse("{\"uid\": \"1111\", \"pid\": \"1112\", \"role\": \"2\"}");
+    payload = nlohmann::json::parse(
+        "{\"uid\": \"1111\", \"callingUid\": \"1111\", \"pid\": \"1112\", \"role\": \"2\"}");
     cgroupEventHandler->HandleReportKeyThread(ResType::RES_TYPE_REPORT_KEY_THREAD, 0, payload);
 
-    payload = nlohmann::json::parse("{\"uid\": \"1111\", \"pid\": \"1112\", \"tid\": \"1112\"}");
+    payload = nlohmann::json::parse(
+        "{\"uid\": \"1111\", \"callingUid\": \"1111\", \"pid\": \"1112\", \"tid\": \"1112\"}");
     cgroupEventHandler->HandleReportKeyThread(ResType::RES_TYPE_REPORT_KEY_THREAD, 0, payload);
 
-    payload = nlohmann::json::parse("{\"uid\": \"1111\", \"pid\": \"1112\"}");
+    payload = nlohmann::json::parse("{\"uid\": \"1111\", \"callingUid\": \"1111\", \"pid\": \"1112\"}");
     cgroupEventHandler->HandleReportKeyThread(ResType::RES_TYPE_REPORT_KEY_THREAD, 0, payload);
+}
+
+/**
+ * @tc.name: CGroupSchedTest_ReportKeyThreadUidValidation
+ * @tc.desc: reject spoofed or missing callingUid before creating process records
+ * @tc.type: FUNC
+ */
+HWTEST_F(CGroupSchedTest, CGroupSchedTest_ReportKeyThreadUidValidation, Function | MediumTest | Level1)
+{
+    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
+    cgroupEventHandler->SetSupervisor(supervisor_);
+    auto app = supervisor_->GetAppRecordNonNull(1111);
+    constexpr int32_t testPid = 9999;
+    nlohmann::json payload = {
+        { "uid", "1111" }, { "callingUid", "2222" }, { "pid", "9999" }, { "tid", "9999" }, { "role", "2" }
+    };
+
+    cgroupEventHandler->HandleReportKeyThread(ResType::RES_TYPE_REPORT_KEY_THREAD, 0, payload);
+    EXPECT_EQ(app->GetProcessRecord(testPid), nullptr);
+
+    payload.erase("callingUid");
+    cgroupEventHandler->HandleReportKeyThread(ResType::RES_TYPE_REPORT_KEY_THREAD, 0, payload);
+    EXPECT_EQ(app->GetProcessRecord(testPid), nullptr);
+
+    payload["callingUid"] = "1111";
+    cgroupEventHandler->HandleReportKeyThread(ResType::RES_TYPE_REPORT_KEY_THREAD, 0, payload);
+    EXPECT_NE(app->GetProcessRecord(testPid), nullptr);
 }
 
 /**
@@ -1462,1354 +1566,377 @@ HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_040, Function | Med
     EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
 }
 
+
 /**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_041
- * @tc.desc: cgroup event handler Test
+ * @tc.name: CGroupSchedTest_SchedController_DeliverResource_001
+ * @tc.desc: DeliverResource with non-null reply forwards resType/value/payload to
+ *           DeliverResourceExt and echoes result into reply
  * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
  */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_041, Function | MediumTest | Level1)
+HWTEST_F(CGroupSchedTest, CGroupSchedTest_SchedController_DeliverResource_001, Function | MediumTest | Level1)
 {
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_REPORT_SCENE_SCHED;
-    int64_t value = 1235;
+    ScopedDeliverFunc guard;
+    nlohmann::json reply;
     nlohmann::json payload;
     payload["uid"] = std::to_string(1000);
     payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_042
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_042, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_WEB_GESTURE_MOVE;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_043
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_043, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_WEB_SLIDE_NORMAL;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_044
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_044, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_LOAD_URL;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_045
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_045, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_MOUSEWHEEL;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_046
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_046, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_WEBVIEW_AUDIO_STATUS_CHANGE;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_047
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_047, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_MMI_INPUT_STATE;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_048
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_048, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_ANCO_CUST;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_050
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_050, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_TIMEZONE_CHANGED;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_051
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_051, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_CONNECTION_OBSERVER;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_052
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_052, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_AV_SESSION_ON_SESSION_CREATE;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_053
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_053, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_AV_SESSION_ON_SESSION_RELEASE;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_054
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_054, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_AV_SESSION_ON_TOP_SESSION_CHANGE;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_055
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_055, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_ON_APP_STATE_CHANGED;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_056
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_056, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_EFFICIENCY_RESOURCES_STATE_CHANGED;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_057
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_057, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_AV_CODEC_STATE;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_058
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_058, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_NITZ_TIME_CHANGED;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_059
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_059, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_TIME_CHANGED;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_060
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_060, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_NITZ_TIMEZONE_CHANGED;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_061
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_061, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_CHARGING_DISCHARGING;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_062
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_062, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_USB_DEVICE;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_063
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_063, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_CALL_STATE_CHANGED;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_064
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_064, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_WIFI_P2P_STATE_CHANGED;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_065
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_065, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_APP_ASSOCIATED_START;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_066
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_066, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_THERMAL_STATE;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_067
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_067, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_SOCPERF_CUST_EVENT_BEGIN;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_068
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_068, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_SOCPERF_CUST_EVENT_END;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_069
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_069, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_WINDOW_DRAWING_CONTENT_CHANGE;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_070
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_070, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_REPORT_SCREEN_CAPTURE;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_071
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_071, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_LONG_FRAME;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_072
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_072, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_KEY_PERF_SCENE;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_073
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_073, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_SUPER_LAUNCHER;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_074
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_074, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_CAST_SCREEN;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_075
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_075, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPR_SCREEN_COLLABROATION;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_076
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_076, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_SA_CONTROL_APP_EVENT;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_077
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_077, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_SYSTEM_CPU_LOAD;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_078
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_078, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_UPLOAD_DOWNLOAD;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_079
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_079, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_SPLIT_SCREEN;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_80
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_080, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_FLOATING_WINDOW;
-    int64_t value = 1235;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.test";
-    payload["hostPid"] = std::to_string(2024);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string(0);
-    cgroupEventHandler->HandleProcessDied(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_081
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_081, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_WINDOW_FOCUS;
-    int64_t value = ResType::WindowFocusStatus::WINDOW_FOCUS;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["windowId"] = std::to_string(100);
-    payload["windowType"] = std::to_string(200);
-    payload["displayId"] = 0;
-    cgroupEventHandler->HandleFocusStateChange(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_082
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_082, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_WINDOW_FOCUS;
-    int64_t value = ResType::WindowFocusStatus::WINDOW_UNFOCUS;
-    nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["windowId"] = std::to_string(100);
-    payload["windowType"] = std::to_string(200);
-    payload["displayId"] = 0;
-    cgroupEventHandler->HandleFocusStateChange(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_083
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_083, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_PROCESS_STATE_CHANGE;
-    int64_t value = ResType::ProcessStatus::PROCESS_CREATED;
-    nlohmann::json payload;
-    cgroupEventHandler->HandleProcessStateChangedEx(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-
-    value = ResType::ProcessStatus::PROCESS_DIED;
-    cgroupEventHandler->HandleProcessStateChangedEx(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-
-    value = ResType::ProcessStatus::PROCESS_BACKGROUND;
-    cgroupEventHandler->HandleProcessStateChangedEx(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_085
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_085, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    cgroupEventHandler->ProcessEvent(1, 1235);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_086
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_086, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->HandleAbilityAdded(501, "test");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    cgroupEventHandler->HandleAbilityAdded(501, "test");
-    cgroupEventHandler->HandleAbilityAdded(3301, "test");
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_087
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_087, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
     uint32_t resType = ResType::RES_TYPE_REPORT_RENDER_THREAD;
-    int64_t value = ResType::TRANSIENT_TASK_START;
-    nlohmann::json payload;
-    cgroupEventHandler->HandleTransientTaskStatus(resType, value, payload);
-    payload["uid"] = std::to_string(0);
-    cgroupEventHandler->HandleTransientTaskStatus(resType, value, payload);
-    payload["pid"] = std::to_string(1234);
-    cgroupEventHandler->HandleTransientTaskStatus(resType, value, payload);
-    payload["bundleName"] = "com.ohos.test";
-    cgroupEventHandler->HandleTransientTaskStatus(resType, value, payload);
-    value = ResType::TRANSIENT_TASK_END;
-    cgroupEventHandler->HandleTransientTaskStatus(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
+    int64_t value = 1235;
+    auto data = std::make_shared<ResData>(resType, value, payload, reply);
+
+    auto ret = SchedController::GetInstance().DeliverResource(data);
+
+    EXPECT_EQ(ret, 0);
+    EXPECT_EQ(g_deliverCall.callCount, 1);
+    EXPECT_EQ(g_deliverCall.resType, resType);
+    EXPECT_EQ(g_deliverCall.value, value);
+    EXPECT_EQ(g_deliverCall.payload, payload);
+    EXPECT_EQ(reply["resType"], resType);
+    EXPECT_EQ(reply["value"], value);
+    EXPECT_EQ(reply["payload"], payload);
+    EXPECT_EQ(g_deliverCall.reply, &reply);
 }
 
 /**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_088
- * @tc.desc: cgroup event handler Test
+ * @tc.name: CGroupSchedTest_SchedController_DeliverResource_002
+ * @tc.desc: DeliverResource with null reply still forwards the call downstream
  * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
  */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_088, Function | MediumTest | Level1)
+HWTEST_F(CGroupSchedTest, CGroupSchedTest_SchedController_DeliverResource_002, Function | MediumTest | Level1)
 {
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
+    ScopedDeliverFunc guard;
+    nlohmann::json payload;
+    payload["uid"] = std::to_string(1000);
     uint32_t resType = ResType::RES_TYPE_REPORT_RENDER_THREAD;
-    int64_t value = ResType::CONTINUOUS_TASK_START;
+    int64_t value = 1235;
+    auto data = std::make_shared<ResData>(resType, value, payload);
+    EXPECT_EQ(data->reply, nullptr);
+
+    auto ret = SchedController::GetInstance().DeliverResource(data);
+
+    EXPECT_EQ(ret, 0);
+    EXPECT_EQ(g_deliverCall.callCount, 1);
+    EXPECT_EQ(g_deliverCall.resType, resType);
+    EXPECT_EQ(g_deliverCall.value, value);
+    EXPECT_EQ(g_deliverCall.reply, nullptr);
+}
+
+/**
+ * @tc.name: CGroupSchedTest_SchedController_DeliverResource_003
+ * @tc.desc: DeliverResource returns 0 without calling downstream when
+ *           deliverResourceExtFunc_ is nullptr, reply keeps its sentinel value
+ * @tc.type: FUNC
+ */
+HWTEST_F(CGroupSchedTest, CGroupSchedTest_SchedController_DeliverResource_003, Function | MediumTest | Level1)
+{
+    ScopedDeliverFunc guard(nullptr);
+    nlohmann::json reply;
+    reply["sentinel"] = "unchanged";
     nlohmann::json payload;
-    cgroupEventHandler->HandleContinuousTaskStatus(resType, value, payload);
-    payload["uid"] = std::to_string(0);
-    cgroupEventHandler->HandleContinuousTaskStatus(resType, value, payload);
+    payload["uid"] = std::to_string(1000);
+    uint32_t resType = ResType::RES_TYPE_REPORT_RENDER_THREAD;
+    int64_t value = 1235;
+    auto data = std::make_shared<ResData>(resType, value, payload, reply);
+
+    auto ret = SchedController::GetInstance().DeliverResource(data);
+
+    EXPECT_EQ(ret, 0);
+    EXPECT_EQ(g_deliverCall.callCount, 0);
+    EXPECT_EQ(reply["sentinel"], "unchanged");
+}
+
+/**
+ * @tc.name: CGroupSchedTest_SchedController_DeliverResource_004
+ * @tc.desc: DeliverResource passes the caller's reply pointer identity downstream
+ * @tc.type: FUNC
+ */
+HWTEST_F(CGroupSchedTest, CGroupSchedTest_SchedController_DeliverResource_004, Function | MediumTest | Level1)
+{
+    ScopedDeliverFunc guard;
+    nlohmann::json reply;
+    nlohmann::json payload;
+    payload["uid"] = std::to_string(1000);
+    uint32_t resType = ResType::RES_TYPE_REPORT_RENDER_THREAD;
+    int64_t value = 1235;
+    auto data = std::make_shared<ResData>(resType, value, payload, reply);
+    EXPECT_EQ(data->reply, &reply);
+
+    auto ret = SchedController::GetInstance().DeliverResource(data);
+
+    EXPECT_EQ(ret, 0);
+    EXPECT_EQ(g_deliverCall.callCount, 1);
+    EXPECT_EQ(g_deliverCall.reply, &reply);
+    EXPECT_EQ(g_deliverCall.reply, data->reply);
+}
+
+/**
+ * @tc.name: CGroupSchedTest_SchedController_DeliverResource_005
+ * @tc.desc: DeliverResource forwards int64 boundary values INT64_MIN and INT64_MAX exactly
+ * @tc.type: FUNC
+ */
+HWTEST_F(CGroupSchedTest, CGroupSchedTest_SchedController_DeliverResource_005, Function | MediumTest | Level1)
+{
+    ScopedDeliverFunc guard;
+    nlohmann::json payload;
+    payload["uid"] = std::to_string(1000);
+    uint32_t resType = ResType::RES_TYPE_REPORT_RENDER_THREAD;
+    auto &schedController = SchedController::GetInstance();
+
+    auto retMin = schedController.DeliverResource(std::make_shared<ResData>(resType, INT64_MIN, payload));
+    EXPECT_EQ(retMin, 0);
+    EXPECT_EQ(g_deliverCall.callCount, 1);
+    EXPECT_EQ(g_deliverCall.value, INT64_MIN);
+
+    auto retMax = schedController.DeliverResource(std::make_shared<ResData>(resType, INT64_MAX, payload));
+    EXPECT_EQ(retMax, 0);
+    EXPECT_EQ(g_deliverCall.callCount, 2);
+    EXPECT_EQ(g_deliverCall.value, INT64_MAX);
+}
+
+/**
+ * @tc.name: CGroupSchedTest_OnDeliverResource_001
+ * @tc.desc: exported symbol OnDeliverResource of libcgroup_sched.z.so forwards the
+ *           deliver request to DeliverResourceExt and echoes result into reply
+ * @tc.type: FUNC
+ */
+HWTEST_F(CGroupSchedTest, CGroupSchedTest_OnDeliverResource_001, Function | MediumTest | Level1)
+{
+    ScopedDeliverFunc guard;
+    using OnDeliverResourceFunc = int32_t (*)(const std::shared_ptr<ResData>&);
+    auto handle = dlopen("libcgroup_sched.z.so", RTLD_NOW);
+    ASSERT_NE(handle, nullptr);
+    auto onDeliverResource = reinterpret_cast<OnDeliverResourceFunc>(dlsym(handle, "OnDeliverResource"));
+    ASSERT_NE(onDeliverResource, nullptr);
+
+    nlohmann::json reply;
+    nlohmann::json payload;
+    payload["uid"] = std::to_string(1000);
     payload["pid"] = std::to_string(1234);
-    cgroupEventHandler->HandleContinuousTaskStatus(resType, value, payload);
-    payload["abilityId"] = std::to_string(12);;
-    cgroupEventHandler->HandleContinuousTaskStatus(resType, value, payload);
+    uint32_t resType = ResType::RES_TYPE_REPORT_RENDER_THREAD;
+    int64_t value = 1235;
+    auto data = std::make_shared<ResData>(resType, value, payload, reply);
 
-    value = ResType::CONTINUOUS_TASK_UPDATE;
-    cgroupEventHandler->HandleContinuousTaskStatus(resType, value, payload);
-    payload["typeIds"] = 1;
-    cgroupEventHandler->HandleContinuousTaskStatus(resType, value, payload);
-    payload["typeIds"] = {1, 2, 3};
-    cgroupEventHandler->HandleContinuousTaskStatus(resType, value, payload);
+    auto ret = onDeliverResource(data);
 
-    value = ResType::CONTINUOUS_TASK_END;
-    cgroupEventHandler->HandleContinuousTaskStatus(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
+    EXPECT_EQ(ret, 0);
+    EXPECT_EQ(g_deliverCall.callCount, 1);
+    EXPECT_EQ(g_deliverCall.resType, resType);
+    EXPECT_EQ(g_deliverCall.value, value);
+    EXPECT_EQ(reply["resType"], resType);
+    EXPECT_EQ(reply["value"], value);
+    dlclose(handle);
 }
 
 /**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_089
- * @tc.desc: cgroup event handler Test
+ * @tc.name: CGroupSchedTest_CgroupEventHandler_WebSubWinTask_001
+ * @tc.desc: HandleReportWebSubWinTaskStatus returns early without crash when
+ *           supervisor_ is nullptr, no process record is affected
  * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
  */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_089, Function | MediumTest | Level1)
+HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_WebSubWinTask_001, Function | MediumTest | Level1)
 {
     auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    uint32_t resType = ResType::RES_TYPE_EXTENSION_STATE_CHANGE;
-    int64_t value = 0;
-    nlohmann::json payload;
-    cgroupEventHandler->HandleUIExtensionAbilityStateChange(resType, value, payload);
-
-    payload["extensionAbilityType"] = std::to_string(0);
-    cgroupEventHandler->HandleUIExtensionAbilityStateChange(resType, value, payload);
-
-    payload["uiExtensionState"] = std::to_string(2);
-    cgroupEventHandler->HandleUIExtensionAbilityStateChange(resType, value, payload);
-
-    payload["extensionAbilityType"] = std::to_string(500);
-    cgroupEventHandler->HandleUIExtensionAbilityStateChange(resType, value, payload);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_090
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB3UW9
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_090, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    std::shared_ptr<ProcessRecord> proc = nullptr;
-    std::shared_ptr<Application> app = nullptr;
-    int32_t state = 1;
-    cgroupEventHandler->UpdateActivepWebRenderInfo(state, 200, proc, app);
-
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    cgroupEventHandler->UpdateActivepWebRenderInfo(state, 200, proc, app);
-    state = 0;
-    app = supervisor_->GetAppRecordNonNull(1000);
-    proc = app->GetProcessRecordNonNull(2000);
-    cgroupEventHandler->UpdateActivepWebRenderInfo(state, 200, proc, app);
-    std::shared_ptr<ProcessRecord> hostProc = app->GetProcessRecordNonNull(3000);
-    proc->hostPid_ = 3000;
-    cgroupEventHandler->UpdateActivepWebRenderInfo(state, 200, proc, app);
-    hostProc->GetWindowInfoNonNull(200);
-    cgroupEventHandler->UpdateActivepWebRenderInfo(state, 200, proc, app);
-    cgroupEventHandler->UpdateActivepWebRenderInfo(state, 300, proc, app);
-    std::shared_ptr<ProcessRecord> procOther = app->GetProcessRecordNonNull(3000);
-    procOther->GetWindowInfoNonNull(300);
-    cgroupEventHandler->UpdateActivepWebRenderInfo(state, 300, proc, app);
-    EXPECT_TRUE(supervisor_->GetAppRecord(1000) != nullptr);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_091
- * @tc.desc: cgroup event handler Test
- * @tc.type: FUNC
- * @tc.require: issuesIB0CYC
- * @tc.desc:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_091, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(supervisor_);
-    EXPECT_NE(cgroupEventHandler->supervisor_, nullptr);
-    uint32_t resType = 0;
-    int64_t value = 0;
-    nlohmann::json payload;
-    payload["UID"] = "1000";
-    payload["PID"] = "1000";
-    cgroupEventHandler->HandleNapModeEvent(resType, value, payload);
+    EXPECT_EQ(cgroupEventHandler->supervisor_, nullptr);
     auto processRecord = supervisor_->GetAppRecordNonNull(1000)->GetProcessRecordNonNull(1000);
-    cgroupEventHandler->HandleNapModeEvent(resType, value, payload);
+    // pre-set a non-default state so the assertion below detects any unintended mutation
+    processRecord->webSubWinTaskState_ = true;
+    nlohmann::json payload;
+    payload["pid"] = "1000";
+    cgroupEventHandler->HandleReportWebSubWinTaskStatus(
+        ResType::RES_TYPE_WEB_SUBWIN_TASK, ResType::WebSubwinCall::WEB_SUBWIN_CALL_START, payload);
+    EXPECT_EQ(cgroupEventHandler->supervisor_, nullptr);
+    EXPECT_TRUE(processRecord->webSubWinTaskState_);
 }
 
 /**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_092
- * @tc.desc: cgroup event handler Test
+ * @tc.name: CGroupSchedTest_CgroupEventHandler_WebSubWinTask_002
+ * @tc.desc: HandleReportWebSubWinTaskStatus returns early when payload does not
+ *           contain a string "pid" field, process state keeps unchanged
  * @tc.type: FUNC
- * @tc.require: issuesIB0CYC
- * @tc.desc:
  */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_092, Function | MediumTest | Level1)
+HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_WebSubWinTask_002, Function | MediumTest | Level1)
 {
     auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    cgroupEventHandler->SetSupervisor(nullptr);
-    EXPECT_TRUE(cgroupEventHandler->supervisor_ == nullptr);
-    uint32_t resType = 0;
-    int64_t value = 0;
-    nlohmann::json payload;
-    cgroupEventHandler->HandleNapModeEvent(resType, value, payload);
     cgroupEventHandler->SetSupervisor(supervisor_);
-    EXPECT_NE(cgroupEventHandler->supervisor_, nullptr);
-    payload["uid"] = "0";
+    auto processRecord = supervisor_->GetAppRecordNonNull(1000)->GetProcessRecordNonNull(1000);
+    processRecord->webSubWinTaskState_ = true;
+    nlohmann::json payload;
+    cgroupEventHandler->HandleReportWebSubWinTaskStatus(
+        ResType::RES_TYPE_WEB_SUBWIN_TASK, ResType::WebSubwinCall::WEB_SUBWIN_CALL_STOP, payload);
+    EXPECT_TRUE(processRecord->webSubWinTaskState_);
+}
+
+/**
+ * @tc.name: CGroupSchedTest_CgroupEventHandler_WebSubWinTask_003
+ * @tc.desc: HandleReportWebSubWinTaskStatus returns early when parsed pid <= 0,
+ *           process state keeps unchanged
+ * @tc.type: FUNC
+ */
+HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_WebSubWinTask_003, Function | MediumTest | Level1)
+{
+    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
+    cgroupEventHandler->SetSupervisor(supervisor_);
+    auto processRecord = supervisor_->GetAppRecordNonNull(1000)->GetProcessRecordNonNull(1000);
+    processRecord->webSubWinTaskState_ = true;
+    nlohmann::json payload;
     payload["pid"] = "0";
-    cgroupEventHandler->HandleNapModeEvent(resType, value, payload);
-    payload["UID"] = "0";
-    payload["PID"] = "0";
-    cgroupEventHandler->HandleNapModeEvent(resType, value, payload);
+    cgroupEventHandler->HandleReportWebSubWinTaskStatus(
+        ResType::RES_TYPE_WEB_SUBWIN_TASK, ResType::WebSubwinCall::WEB_SUBWIN_CALL_START, payload);
+    EXPECT_TRUE(processRecord->webSubWinTaskState_);
+    payload["pid"] = "-1";
+    cgroupEventHandler->HandleReportWebSubWinTaskStatus(
+        ResType::RES_TYPE_WEB_SUBWIN_TASK, ResType::WebSubwinCall::WEB_SUBWIN_CALL_START, payload);
+    EXPECT_TRUE(processRecord->webSubWinTaskState_);
 }
 
 /**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_GamePrelaunch_002
- * @tc.desc: Test HandlePrelaunch with GAME_PRELAUNCH mode
+ * @tc.name: CGroupSchedTest_CgroupEventHandler_WebSubWinTask_004
+ * @tc.desc: HandleReportWebSubWinTaskStatus returns early without crash when no
+ *           process record matches the reported pid, existing records unaffected
  * @tc.type: FUNC
- * @tc.require:
  */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_GamePrelaunch_002, Function | MediumTest | Level1)
-{
-    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
-    
-    // Test with GAME_PRELAUNCH and ABILITY_STATE_CREATE
-    // HandlePrelaunch only handles PRE_LAUNCH, not GAME_PRELAUNCH
-    bool result = cgroupEventHandler->HandlePrelaunch(
-        (int32_t)AppExecFwk::AbilityState::ABILITY_STATE_CREATE,
-        (int32_t)AppExecFwk::PreloadMode::GAME_PRELAUNCH);
-    EXPECT_FALSE(result);
-    
-    // Test with GAME_PRELAUNCH and ABILITY_STATE_BACKGROUND
-    result = cgroupEventHandler->HandlePrelaunch(
-        (int32_t)AppExecFwk::AbilityState::ABILITY_STATE_BACKGROUND,
-        (int32_t)AppExecFwk::PreloadMode::GAME_PRELAUNCH);
-    EXPECT_FALSE(result);
-    
-    // Test with GAME_PRELAUNCH and other states
-    result = cgroupEventHandler->HandlePrelaunch(
-        (int32_t)AppExecFwk::AbilityState::ABILITY_STATE_FOREGROUND,
-        (int32_t)AppExecFwk::PreloadMode::GAME_PRELAUNCH);
-    EXPECT_FALSE(result);
-}
-
-/**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_GamePrelaunch_005
- * @tc.desc: Test HandleAbilityStateChanged with GAME_PRELAUNCH mode
- * @tc.type: FUNC
- * @tc.require:
- */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_GamePrelaunch_005, Function | MediumTest | Level1)
+HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_WebSubWinTask_004, Function | MediumTest | Level1)
 {
     auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
     cgroupEventHandler->SetSupervisor(supervisor_);
-    
-    // Create process first
-    uint32_t resType = ResType::RES_TYPE_REPORT_RENDER_THREAD;
-    int64_t value = 1235;
+    auto processRecord = supervisor_->GetAppRecordNonNull(1000)->GetProcessRecordNonNull(1000);
+    // pre-set a non-default state so the assertion below detects any unintended mutation
+    processRecord->webSubWinTaskState_ = true;
     nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.game.test";
-    payload["abilityName"] = "GameAbility";
-    payload["recordId"] = std::to_string(1);
-    payload["hostPid"] = std::to_string(0);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string((int32_t)AppExecFwk::PreloadMode::GAME_PRELAUNCH);
-    cgroupEventHandler->HandleProcessCreated(resType, value, payload);
-    
-    // Test ability state change with GAME_PRELAUNCH and ABILITY_STATE_CREATE
-    payload["abilityState"] = std::to_string((int32_t)AppExecFwk::AbilityState::ABILITY_STATE_CREATE);
-    payload["abilityType"] = std::to_string((int32_t)AppExecFwk::AbilityType::PAGE);
-    cgroupEventHandler->HandleAbilityStateChanged(resType, value, payload);
-    
-    // Verify that no cgroup adjustment happened (should be ignored)
-    auto procRecord = supervisor_->GetAppRecord(1000)->GetProcessRecord(1234);
-    EXPECT_TRUE(procRecord != nullptr);
-    EXPECT_TRUE(procRecord->setSchedGroup_ != SP_FOREGROUND);
+    payload["pid"] = "4321"; // no such process record
+    cgroupEventHandler->HandleReportWebSubWinTaskStatus(
+        ResType::RES_TYPE_WEB_SUBWIN_TASK, ResType::WebSubwinCall::WEB_SUBWIN_CALL_START, payload);
+    EXPECT_TRUE(processRecord->webSubWinTaskState_);
 }
 
 /**
- * @tc.name: CGroupSchedTest_CgroupEventHandler_GamePrelaunch_006
- * @tc.desc: Test HandleProcessStateChanged with GAME_PRELAUNCH mode and FOREGROUND state
+ * @tc.name: CGroupSchedTest_CgroupEventHandler_WebSubWinTask_005
+ * @tc.desc: HandleReportWebSubWinTaskStatus sets webSubWinTaskState_ to true on START
+ *           and posts the delayed check task on the singleton handler
  * @tc.type: FUNC
- * @tc.require:
  */
-HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_GamePrelaunch_006, Function | MediumTest | Level1)
+HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_WebSubWinTask_005, Function | MediumTest | Level1)
+{
+    auto &schedController = SchedController::GetInstance();
+    schedController.Init();
+    ASSERT_NE(schedController.GetCgroupEventHandler(), nullptr);
+
+    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
+    cgroupEventHandler->SetSupervisor(supervisor_);
+    auto processRecord = supervisor_->GetAppRecordNonNull(1000)->GetProcessRecordNonNull(1000);
+    int32_t pid = 1000;
+    int32_t uid = 1000;
+    nlohmann::json payload;
+    payload["pid"] = std::to_string(pid);
+
+    cgroupEventHandler->HandleReportWebSubWinTaskStatus(
+        ResType::RES_TYPE_WEB_SUBWIN_TASK, ResType::WebSubwinCall::WEB_SUBWIN_CALL_START, payload);
+    EXPECT_TRUE(processRecord->webSubWinTaskState_);
+
+    // cleanup: cancel the pending delayed task on the singleton handler, the task
+    // captures the raw `this` of the local handler which dies at test end
+    std::string taskName = "webSubWinTask" + std::to_string(pid) + std::to_string(uid);
+    schedController.GetCgroupEventHandler()->RemoveTask(taskName);
+    EXPECT_TRUE(processRecord->webSubWinTaskState_);
+}
+
+/**
+ * @tc.name: CGroupSchedTest_CgroupEventHandler_WebSubWinTask_006
+ * @tc.desc: HandleReportWebSubWinTaskStatus resets webSubWinTaskState_ to false on
+ *           STOP, no delayed check task is expected to be posted
+ * @tc.type: FUNC
+ */
+HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_WebSubWinTask_006, Function | MediumTest | Level1)
 {
     auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
     cgroupEventHandler->SetSupervisor(supervisor_);
-    
-    // Create process first
-    uint32_t resType = ResType::RES_TYPE_REPORT_RENDER_THREAD;
-    int64_t value = 1235;
+    auto processRecord = supervisor_->GetAppRecordNonNull(1000)->GetProcessRecordNonNull(1000);
     nlohmann::json payload;
-    payload["uid"] = std::to_string(1000);
-    payload["pid"] = std::to_string(1234);
-    payload["bundleName"] = "com.ohos.game.test";
-    payload["hostPid"] = std::to_string(0);
-    payload["extensionType"] = std::to_string(INVALID_EXTENSION_TYPE);
-    payload["processType"] = std::to_string((int32_t)AppExecFwk::ProcessType::NORMAL);
-    payload["preloadMode"] = std::to_string((int32_t)AppExecFwk::PreloadMode::GAME_PRELAUNCH);
-    cgroupEventHandler->HandleProcessCreated(resType, value, payload);
-    
-    // Test process state change with GAME_PRELAUNCH and FOREGROUND
-    payload["state"] = std::to_string((int32_t)ResType::ProcessStatus::PROCESS_FOREGROUND);
-    cgroupEventHandler->HandleProcessStateChanged(resType, value, payload);
-    
-    // Verify that no cgroup adjustment happened (should be ignored)
-    auto procRecord = supervisor_->GetAppRecord(1000)->GetProcessRecord(1234);
-    EXPECT_TRUE(procRecord != nullptr);
-    EXPECT_TRUE(procRecord->setSchedGroup_ != SP_FOREGROUND);
+    payload["pid"] = "1000";
+
+    cgroupEventHandler->HandleReportWebSubWinTaskStatus(
+        ResType::RES_TYPE_WEB_SUBWIN_TASK, ResType::WebSubwinCall::WEB_SUBWIN_CALL_START, payload);
+    EXPECT_TRUE(processRecord->webSubWinTaskState_);
+
+    cgroupEventHandler->HandleReportWebSubWinTaskStatus(
+        ResType::RES_TYPE_WEB_SUBWIN_TASK, ResType::WebSubwinCall::WEB_SUBWIN_CALL_STOP, payload);
+    EXPECT_FALSE(processRecord->webSubWinTaskState_);
 }
 
+/**
+ * @tc.name: CGroupSchedTest_CgroupEventHandler_WebSubWinTask_007
+ * @tc.desc: CheckWebSubWinTaskStatus returns early without crash when
+ *           supervisor_ is nullptr, no process record is affected
+ * @tc.type: FUNC
+ */
+HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_WebSubWinTask_007, Function | MediumTest | Level1)
+{
+    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
+    EXPECT_EQ(cgroupEventHandler->supervisor_, nullptr);
+    auto processRecord = supervisor_->GetAppRecordNonNull(1000)->GetProcessRecordNonNull(1000);
+    // pre-set a non-default state so the assertion below detects any unintended mutation
+    processRecord->webSubWinTaskState_ = true;
+    cgroupEventHandler->CheckWebSubWinTaskStatus(ResType::RES_TYPE_WEB_SUBWIN_TASK, 1000, 1000);
+    EXPECT_TRUE(processRecord->webSubWinTaskState_);
+}
+
+/**
+ * @tc.name: CGroupSchedTest_CgroupEventHandler_WebSubWinTask_008
+ * @tc.desc: CheckWebSubWinTaskStatus returns early without crash when neither the
+ *           app record nor the process record exists for the given uid/pid
+ * @tc.type: FUNC
+ */
+HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_WebSubWinTask_008, Function | MediumTest | Level1)
+{
+    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
+    cgroupEventHandler->SetSupervisor(supervisor_);
+    auto processRecord = supervisor_->GetAppRecordNonNull(1000)->GetProcessRecordNonNull(1000);
+    processRecord->webSubWinTaskState_ = true;
+    // uid without app record
+    cgroupEventHandler->CheckWebSubWinTaskStatus(ResType::RES_TYPE_WEB_SUBWIN_TASK, 4321, 4321);
+    // app record exists but pid record does not
+    supervisor_->GetAppRecordNonNull(2000);
+    cgroupEventHandler->CheckWebSubWinTaskStatus(ResType::RES_TYPE_WEB_SUBWIN_TASK, 2000, 2222);
+    EXPECT_TRUE(processRecord->webSubWinTaskState_);
+}
+
+/**
+ * @tc.name: CGroupSchedTest_CgroupEventHandler_WebSubWinTask_009
+ * @tc.desc: CheckWebSubWinTaskStatus resets webSubWinTaskState_ from true to false
+ *           when the delayed check fires on a started web subwin task
+ * @tc.type: FUNC
+ */
+HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_WebSubWinTask_009, Function | MediumTest | Level1)
+{
+    ScopedReportFunc reportGuard;
+    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
+    cgroupEventHandler->SetSupervisor(supervisor_);
+    auto processRecord = supervisor_->GetAppRecordNonNull(1000)->GetProcessRecordNonNull(1000);
+    processRecord->webSubWinTaskState_ = true;
+    cgroupEventHandler->CheckWebSubWinTaskStatus(ResType::RES_TYPE_WEB_SUBWIN_TASK, 1000, 1000);
+    EXPECT_FALSE(processRecord->webSubWinTaskState_);
+    // a true -> false transition on timeout must report the state change downstream
+    EXPECT_EQ(g_reportCallCount, 1);
+}
+
+/**
+ * @tc.name: CGroupSchedTest_CgroupEventHandler_WebSubWinTask_010
+ * @tc.desc: CheckWebSubWinTaskStatus keeps webSubWinTaskState_ false when the task
+ *           was not started, no state change or report happens
+ * @tc.type: FUNC
+ */
+HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_WebSubWinTask_010, Function | MediumTest | Level1)
+{
+    ScopedReportFunc reportGuard;
+    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
+    cgroupEventHandler->SetSupervisor(supervisor_);
+    auto processRecord = supervisor_->GetAppRecordNonNull(1000)->GetProcessRecordNonNull(1000);
+    processRecord->webSubWinTaskState_ = false;
+    cgroupEventHandler->CheckWebSubWinTaskStatus(ResType::RES_TYPE_WEB_SUBWIN_TASK, 1000, 1000);
+    EXPECT_FALSE(processRecord->webSubWinTaskState_);
+    // task was never started, so no state transition and no report must happen
+    EXPECT_EQ(g_reportCallCount, 0);
+}
 } // namespace CgroupSetting
 } // namespace ResourceSchedule
 } // namespace OHOS
