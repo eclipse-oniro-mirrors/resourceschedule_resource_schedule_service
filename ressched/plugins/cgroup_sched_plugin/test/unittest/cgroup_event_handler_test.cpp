@@ -26,12 +26,95 @@
 #include "ability_info.h"
 #include "background_mode.h"
 #include "appmgr/app_mgr_constants.h"
+#include "ressched_utils.h"
 
 using namespace testing::ext;
 using namespace OHOS::ResourceSchedule::CgroupSetting;
 
 namespace OHOS {
 namespace ResourceSchedule {
+namespace {
+    // record of the last DeliverResourceExt forwarding behavior
+    struct DeliverCallRecord {
+        int32_t callCount = 0;
+        uint32_t resType = 0;
+        int64_t value = 0;
+        nlohmann::json payload;
+        nlohmann::json* reply = nullptr;
+    };
+
+    DeliverCallRecord g_deliverCall;
+
+    // fake impl of DeliverResourceExtFunc: echoes resType/value/payload into reply
+    // and records the call into g_deliverCall
+    void FakeDeliverResourceExt(uint32_t resType, int64_t value, const nlohmann::json& payload,
+        nlohmann::json* reply)
+    {
+        g_deliverCall.callCount++;
+        g_deliverCall.resType = resType;
+        g_deliverCall.value = value;
+        g_deliverCall.payload = payload;
+        g_deliverCall.reply = reply;
+        if (reply != nullptr) {
+            (*reply)["resType"] = resType;
+            (*reply)["value"] = value;
+            (*reply)["payload"] = payload;
+        }
+    }
+
+    // RAII guard: installs injected deliverResourceExtFunc_ and resets g_deliverCall on
+    // construction, restores the original pointer on destruction (even if ASSERT returns early)
+    class ScopedDeliverFunc {
+    public:
+        explicit ScopedDeliverFunc(DeliverResourceExtFunc func = &FakeDeliverResourceExt)
+        {
+            originFunc_ = ResSchedUtils::GetInstance().deliverResourceExtFunc_;
+            ResSchedUtils::GetInstance().deliverResourceExtFunc_ = func;
+            g_deliverCall = DeliverCallRecord();
+        }
+
+        ~ScopedDeliverFunc()
+        {
+            ResSchedUtils::GetInstance().deliverResourceExtFunc_ = originFunc_;
+        }
+
+    private:
+        DeliverResourceExtFunc originFunc_ = nullptr;
+    };
+
+    // counts ReportSysEvent invocations so tests can verify whether a state
+    // transition actually reported a system event
+    int32_t g_reportCallCount = 0;
+
+    void FakeReportSysEvent(Application &app, ProcessRecord &pr, uint32_t resType, int32_t state)
+    {
+        (void)app;
+        (void)pr;
+        (void)resType;
+        (void)state;
+        g_reportCallCount++;
+    }
+
+    // RAII guard: installs injected reportSysEventFunc_ and resets g_reportCallCount on
+    // construction, restores the original pointer on destruction
+    class ScopedReportFunc {
+    public:
+        explicit ScopedReportFunc(ReportSysEventFunc func = &FakeReportSysEvent)
+        {
+            originFunc_ = ResSchedUtils::GetInstance().reportSysEventFunc_;
+            ResSchedUtils::GetInstance().reportSysEventFunc_ = func;
+            g_reportCallCount = 0;
+        }
+
+        ~ScopedReportFunc()
+        {
+            ResSchedUtils::GetInstance().reportSysEventFunc_ = originFunc_;
+        }
+
+    private:
+        ReportSysEventFunc originFunc_ = nullptr;
+    };
+} // namespace
 namespace CgroupSetting {
 void CGroupSchedTest::SetUpTestCase(void)
 {
@@ -1483,6 +1566,377 @@ HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_040, Function | Med
     EXPECT_TRUE(supervisor_->GetAppRecord(1000) == nullptr);
 }
 
+
+/**
+ * @tc.name: CGroupSchedTest_SchedController_DeliverResource_001
+ * @tc.desc: DeliverResource with non-null reply forwards resType/value/payload to
+ *           DeliverResourceExt and echoes result into reply
+ * @tc.type: FUNC
+ */
+HWTEST_F(CGroupSchedTest, CGroupSchedTest_SchedController_DeliverResource_001, Function | MediumTest | Level1)
+{
+    ScopedDeliverFunc guard;
+    nlohmann::json reply;
+    nlohmann::json payload;
+    payload["uid"] = std::to_string(1000);
+    payload["pid"] = std::to_string(1234);
+    uint32_t resType = ResType::RES_TYPE_REPORT_RENDER_THREAD;
+    int64_t value = 1235;
+    auto data = std::make_shared<ResData>(resType, value, payload, reply);
+
+    auto ret = SchedController::GetInstance().DeliverResource(data);
+
+    EXPECT_EQ(ret, 0);
+    EXPECT_EQ(g_deliverCall.callCount, 1);
+    EXPECT_EQ(g_deliverCall.resType, resType);
+    EXPECT_EQ(g_deliverCall.value, value);
+    EXPECT_EQ(g_deliverCall.payload, payload);
+    EXPECT_EQ(reply["resType"], resType);
+    EXPECT_EQ(reply["value"], value);
+    EXPECT_EQ(reply["payload"], payload);
+    EXPECT_EQ(g_deliverCall.reply, &reply);
+}
+
+/**
+ * @tc.name: CGroupSchedTest_SchedController_DeliverResource_002
+ * @tc.desc: DeliverResource with null reply still forwards the call downstream
+ * @tc.type: FUNC
+ */
+HWTEST_F(CGroupSchedTest, CGroupSchedTest_SchedController_DeliverResource_002, Function | MediumTest | Level1)
+{
+    ScopedDeliverFunc guard;
+    nlohmann::json payload;
+    payload["uid"] = std::to_string(1000);
+    uint32_t resType = ResType::RES_TYPE_REPORT_RENDER_THREAD;
+    int64_t value = 1235;
+    auto data = std::make_shared<ResData>(resType, value, payload);
+    EXPECT_EQ(data->reply, nullptr);
+
+    auto ret = SchedController::GetInstance().DeliverResource(data);
+
+    EXPECT_EQ(ret, 0);
+    EXPECT_EQ(g_deliverCall.callCount, 1);
+    EXPECT_EQ(g_deliverCall.resType, resType);
+    EXPECT_EQ(g_deliverCall.value, value);
+    EXPECT_EQ(g_deliverCall.reply, nullptr);
+}
+
+/**
+ * @tc.name: CGroupSchedTest_SchedController_DeliverResource_003
+ * @tc.desc: DeliverResource returns 0 without calling downstream when
+ *           deliverResourceExtFunc_ is nullptr, reply keeps its sentinel value
+ * @tc.type: FUNC
+ */
+HWTEST_F(CGroupSchedTest, CGroupSchedTest_SchedController_DeliverResource_003, Function | MediumTest | Level1)
+{
+    ScopedDeliverFunc guard(nullptr);
+    nlohmann::json reply;
+    reply["sentinel"] = "unchanged";
+    nlohmann::json payload;
+    payload["uid"] = std::to_string(1000);
+    uint32_t resType = ResType::RES_TYPE_REPORT_RENDER_THREAD;
+    int64_t value = 1235;
+    auto data = std::make_shared<ResData>(resType, value, payload, reply);
+
+    auto ret = SchedController::GetInstance().DeliverResource(data);
+
+    EXPECT_EQ(ret, 0);
+    EXPECT_EQ(g_deliverCall.callCount, 0);
+    EXPECT_EQ(reply["sentinel"], "unchanged");
+}
+
+/**
+ * @tc.name: CGroupSchedTest_SchedController_DeliverResource_004
+ * @tc.desc: DeliverResource passes the caller's reply pointer identity downstream
+ * @tc.type: FUNC
+ */
+HWTEST_F(CGroupSchedTest, CGroupSchedTest_SchedController_DeliverResource_004, Function | MediumTest | Level1)
+{
+    ScopedDeliverFunc guard;
+    nlohmann::json reply;
+    nlohmann::json payload;
+    payload["uid"] = std::to_string(1000);
+    uint32_t resType = ResType::RES_TYPE_REPORT_RENDER_THREAD;
+    int64_t value = 1235;
+    auto data = std::make_shared<ResData>(resType, value, payload, reply);
+    EXPECT_EQ(data->reply, &reply);
+
+    auto ret = SchedController::GetInstance().DeliverResource(data);
+
+    EXPECT_EQ(ret, 0);
+    EXPECT_EQ(g_deliverCall.callCount, 1);
+    EXPECT_EQ(g_deliverCall.reply, &reply);
+    EXPECT_EQ(g_deliverCall.reply, data->reply);
+}
+
+/**
+ * @tc.name: CGroupSchedTest_SchedController_DeliverResource_005
+ * @tc.desc: DeliverResource forwards int64 boundary values INT64_MIN and INT64_MAX exactly
+ * @tc.type: FUNC
+ */
+HWTEST_F(CGroupSchedTest, CGroupSchedTest_SchedController_DeliverResource_005, Function | MediumTest | Level1)
+{
+    ScopedDeliverFunc guard;
+    nlohmann::json payload;
+    payload["uid"] = std::to_string(1000);
+    uint32_t resType = ResType::RES_TYPE_REPORT_RENDER_THREAD;
+    auto &schedController = SchedController::GetInstance();
+
+    auto retMin = schedController.DeliverResource(std::make_shared<ResData>(resType, INT64_MIN, payload));
+    EXPECT_EQ(retMin, 0);
+    EXPECT_EQ(g_deliverCall.callCount, 1);
+    EXPECT_EQ(g_deliverCall.value, INT64_MIN);
+
+    auto retMax = schedController.DeliverResource(std::make_shared<ResData>(resType, INT64_MAX, payload));
+    EXPECT_EQ(retMax, 0);
+    EXPECT_EQ(g_deliverCall.callCount, 2);
+    EXPECT_EQ(g_deliverCall.value, INT64_MAX);
+}
+
+/**
+ * @tc.name: CGroupSchedTest_OnDeliverResource_001
+ * @tc.desc: exported symbol OnDeliverResource of libcgroup_sched.z.so forwards the
+ *           deliver request to DeliverResourceExt and echoes result into reply
+ * @tc.type: FUNC
+ */
+HWTEST_F(CGroupSchedTest, CGroupSchedTest_OnDeliverResource_001, Function | MediumTest | Level1)
+{
+    ScopedDeliverFunc guard;
+    using OnDeliverResourceFunc = int32_t (*)(const std::shared_ptr<ResData>&);
+    auto handle = dlopen("libcgroup_sched.z.so", RTLD_NOW);
+    ASSERT_NE(handle, nullptr);
+    auto onDeliverResource = reinterpret_cast<OnDeliverResourceFunc>(dlsym(handle, "OnDeliverResource"));
+    ASSERT_NE(onDeliverResource, nullptr);
+
+    nlohmann::json reply;
+    nlohmann::json payload;
+    payload["uid"] = std::to_string(1000);
+    payload["pid"] = std::to_string(1234);
+    uint32_t resType = ResType::RES_TYPE_REPORT_RENDER_THREAD;
+    int64_t value = 1235;
+    auto data = std::make_shared<ResData>(resType, value, payload, reply);
+
+    auto ret = onDeliverResource(data);
+
+    EXPECT_EQ(ret, 0);
+    EXPECT_EQ(g_deliverCall.callCount, 1);
+    EXPECT_EQ(g_deliverCall.resType, resType);
+    EXPECT_EQ(g_deliverCall.value, value);
+    EXPECT_EQ(reply["resType"], resType);
+    EXPECT_EQ(reply["value"], value);
+    dlclose(handle);
+}
+
+/**
+ * @tc.name: CGroupSchedTest_CgroupEventHandler_WebSubWinTask_001
+ * @tc.desc: HandleReportWebSubWinTaskStatus returns early without crash when
+ *           supervisor_ is nullptr, no process record is affected
+ * @tc.type: FUNC
+ */
+HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_WebSubWinTask_001, Function | MediumTest | Level1)
+{
+    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
+    EXPECT_EQ(cgroupEventHandler->supervisor_, nullptr);
+    auto processRecord = supervisor_->GetAppRecordNonNull(1000)->GetProcessRecordNonNull(1000);
+    // pre-set a non-default state so the assertion below detects any unintended mutation
+    processRecord->webSubWinTaskState_ = true;
+    nlohmann::json payload;
+    payload["pid"] = "1000";
+    cgroupEventHandler->HandleReportWebSubWinTaskStatus(
+        ResType::RES_TYPE_WEB_SUBWIN_TASK, ResType::WebSubwinCall::WEB_SUBWIN_CALL_START, payload);
+    EXPECT_EQ(cgroupEventHandler->supervisor_, nullptr);
+    EXPECT_TRUE(processRecord->webSubWinTaskState_);
+}
+
+/**
+ * @tc.name: CGroupSchedTest_CgroupEventHandler_WebSubWinTask_002
+ * @tc.desc: HandleReportWebSubWinTaskStatus returns early when payload does not
+ *           contain a string "pid" field, process state keeps unchanged
+ * @tc.type: FUNC
+ */
+HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_WebSubWinTask_002, Function | MediumTest | Level1)
+{
+    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
+    cgroupEventHandler->SetSupervisor(supervisor_);
+    auto processRecord = supervisor_->GetAppRecordNonNull(1000)->GetProcessRecordNonNull(1000);
+    processRecord->webSubWinTaskState_ = true;
+    nlohmann::json payload;
+    cgroupEventHandler->HandleReportWebSubWinTaskStatus(
+        ResType::RES_TYPE_WEB_SUBWIN_TASK, ResType::WebSubwinCall::WEB_SUBWIN_CALL_STOP, payload);
+    EXPECT_TRUE(processRecord->webSubWinTaskState_);
+}
+
+/**
+ * @tc.name: CGroupSchedTest_CgroupEventHandler_WebSubWinTask_003
+ * @tc.desc: HandleReportWebSubWinTaskStatus returns early when parsed pid <= 0,
+ *           process state keeps unchanged
+ * @tc.type: FUNC
+ */
+HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_WebSubWinTask_003, Function | MediumTest | Level1)
+{
+    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
+    cgroupEventHandler->SetSupervisor(supervisor_);
+    auto processRecord = supervisor_->GetAppRecordNonNull(1000)->GetProcessRecordNonNull(1000);
+    processRecord->webSubWinTaskState_ = true;
+    nlohmann::json payload;
+    payload["pid"] = "0";
+    cgroupEventHandler->HandleReportWebSubWinTaskStatus(
+        ResType::RES_TYPE_WEB_SUBWIN_TASK, ResType::WebSubwinCall::WEB_SUBWIN_CALL_START, payload);
+    EXPECT_TRUE(processRecord->webSubWinTaskState_);
+    payload["pid"] = "-1";
+    cgroupEventHandler->HandleReportWebSubWinTaskStatus(
+        ResType::RES_TYPE_WEB_SUBWIN_TASK, ResType::WebSubwinCall::WEB_SUBWIN_CALL_START, payload);
+    EXPECT_TRUE(processRecord->webSubWinTaskState_);
+}
+
+/**
+ * @tc.name: CGroupSchedTest_CgroupEventHandler_WebSubWinTask_004
+ * @tc.desc: HandleReportWebSubWinTaskStatus returns early without crash when no
+ *           process record matches the reported pid, existing records unaffected
+ * @tc.type: FUNC
+ */
+HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_WebSubWinTask_004, Function | MediumTest | Level1)
+{
+    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
+    cgroupEventHandler->SetSupervisor(supervisor_);
+    auto processRecord = supervisor_->GetAppRecordNonNull(1000)->GetProcessRecordNonNull(1000);
+    // pre-set a non-default state so the assertion below detects any unintended mutation
+    processRecord->webSubWinTaskState_ = true;
+    nlohmann::json payload;
+    payload["pid"] = "4321"; // no such process record
+    cgroupEventHandler->HandleReportWebSubWinTaskStatus(
+        ResType::RES_TYPE_WEB_SUBWIN_TASK, ResType::WebSubwinCall::WEB_SUBWIN_CALL_START, payload);
+    EXPECT_TRUE(processRecord->webSubWinTaskState_);
+}
+
+/**
+ * @tc.name: CGroupSchedTest_CgroupEventHandler_WebSubWinTask_005
+ * @tc.desc: HandleReportWebSubWinTaskStatus sets webSubWinTaskState_ to true on START
+ *           and posts the delayed check task on the singleton handler
+ * @tc.type: FUNC
+ */
+HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_WebSubWinTask_005, Function | MediumTest | Level1)
+{
+    auto &schedController = SchedController::GetInstance();
+    schedController.Init();
+    ASSERT_NE(schedController.GetCgroupEventHandler(), nullptr);
+
+    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
+    cgroupEventHandler->SetSupervisor(supervisor_);
+    auto processRecord = supervisor_->GetAppRecordNonNull(1000)->GetProcessRecordNonNull(1000);
+    int32_t pid = 1000;
+    int32_t uid = 1000;
+    nlohmann::json payload;
+    payload["pid"] = std::to_string(pid);
+
+    cgroupEventHandler->HandleReportWebSubWinTaskStatus(
+        ResType::RES_TYPE_WEB_SUBWIN_TASK, ResType::WebSubwinCall::WEB_SUBWIN_CALL_START, payload);
+    EXPECT_TRUE(processRecord->webSubWinTaskState_);
+
+    // cleanup: cancel the pending delayed task on the singleton handler, the task
+    // captures the raw `this` of the local handler which dies at test end
+    std::string taskName = "webSubWinTask" + std::to_string(pid) + std::to_string(uid);
+    schedController.GetCgroupEventHandler()->RemoveTask(taskName);
+    EXPECT_TRUE(processRecord->webSubWinTaskState_);
+}
+
+/**
+ * @tc.name: CGroupSchedTest_CgroupEventHandler_WebSubWinTask_006
+ * @tc.desc: HandleReportWebSubWinTaskStatus resets webSubWinTaskState_ to false on
+ *           STOP, no delayed check task is expected to be posted
+ * @tc.type: FUNC
+ */
+HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_WebSubWinTask_006, Function | MediumTest | Level1)
+{
+    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
+    cgroupEventHandler->SetSupervisor(supervisor_);
+    auto processRecord = supervisor_->GetAppRecordNonNull(1000)->GetProcessRecordNonNull(1000);
+    nlohmann::json payload;
+    payload["pid"] = "1000";
+
+    cgroupEventHandler->HandleReportWebSubWinTaskStatus(
+        ResType::RES_TYPE_WEB_SUBWIN_TASK, ResType::WebSubwinCall::WEB_SUBWIN_CALL_START, payload);
+    EXPECT_TRUE(processRecord->webSubWinTaskState_);
+
+    cgroupEventHandler->HandleReportWebSubWinTaskStatus(
+        ResType::RES_TYPE_WEB_SUBWIN_TASK, ResType::WebSubwinCall::WEB_SUBWIN_CALL_STOP, payload);
+    EXPECT_FALSE(processRecord->webSubWinTaskState_);
+}
+
+/**
+ * @tc.name: CGroupSchedTest_CgroupEventHandler_WebSubWinTask_007
+ * @tc.desc: CheckWebSubWinTaskStatus returns early without crash when
+ *           supervisor_ is nullptr, no process record is affected
+ * @tc.type: FUNC
+ */
+HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_WebSubWinTask_007, Function | MediumTest | Level1)
+{
+    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
+    EXPECT_EQ(cgroupEventHandler->supervisor_, nullptr);
+    auto processRecord = supervisor_->GetAppRecordNonNull(1000)->GetProcessRecordNonNull(1000);
+    // pre-set a non-default state so the assertion below detects any unintended mutation
+    processRecord->webSubWinTaskState_ = true;
+    cgroupEventHandler->CheckWebSubWinTaskStatus(ResType::RES_TYPE_WEB_SUBWIN_TASK, 1000, 1000);
+    EXPECT_TRUE(processRecord->webSubWinTaskState_);
+}
+
+/**
+ * @tc.name: CGroupSchedTest_CgroupEventHandler_WebSubWinTask_008
+ * @tc.desc: CheckWebSubWinTaskStatus returns early without crash when neither the
+ *           app record nor the process record exists for the given uid/pid
+ * @tc.type: FUNC
+ */
+HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_WebSubWinTask_008, Function | MediumTest | Level1)
+{
+    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
+    cgroupEventHandler->SetSupervisor(supervisor_);
+    auto processRecord = supervisor_->GetAppRecordNonNull(1000)->GetProcessRecordNonNull(1000);
+    processRecord->webSubWinTaskState_ = true;
+    // uid without app record
+    cgroupEventHandler->CheckWebSubWinTaskStatus(ResType::RES_TYPE_WEB_SUBWIN_TASK, 4321, 4321);
+    // app record exists but pid record does not
+    supervisor_->GetAppRecordNonNull(2000);
+    cgroupEventHandler->CheckWebSubWinTaskStatus(ResType::RES_TYPE_WEB_SUBWIN_TASK, 2000, 2222);
+    EXPECT_TRUE(processRecord->webSubWinTaskState_);
+}
+
+/**
+ * @tc.name: CGroupSchedTest_CgroupEventHandler_WebSubWinTask_009
+ * @tc.desc: CheckWebSubWinTaskStatus resets webSubWinTaskState_ from true to false
+ *           when the delayed check fires on a started web subwin task
+ * @tc.type: FUNC
+ */
+HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_WebSubWinTask_009, Function | MediumTest | Level1)
+{
+    ScopedReportFunc reportGuard;
+    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
+    cgroupEventHandler->SetSupervisor(supervisor_);
+    auto processRecord = supervisor_->GetAppRecordNonNull(1000)->GetProcessRecordNonNull(1000);
+    processRecord->webSubWinTaskState_ = true;
+    cgroupEventHandler->CheckWebSubWinTaskStatus(ResType::RES_TYPE_WEB_SUBWIN_TASK, 1000, 1000);
+    EXPECT_FALSE(processRecord->webSubWinTaskState_);
+    // a true -> false transition on timeout must report the state change downstream
+    EXPECT_EQ(g_reportCallCount, 1);
+}
+
+/**
+ * @tc.name: CGroupSchedTest_CgroupEventHandler_WebSubWinTask_010
+ * @tc.desc: CheckWebSubWinTaskStatus keeps webSubWinTaskState_ false when the task
+ *           was not started, no state change or report happens
+ * @tc.type: FUNC
+ */
+HWTEST_F(CGroupSchedTest, CGroupSchedTest_CgroupEventHandler_WebSubWinTask_010, Function | MediumTest | Level1)
+{
+    ScopedReportFunc reportGuard;
+    auto cgroupEventHandler = std::make_shared<CgroupEventHandler>("CgroupEventHandler_unittest");
+    cgroupEventHandler->SetSupervisor(supervisor_);
+    auto processRecord = supervisor_->GetAppRecordNonNull(1000)->GetProcessRecordNonNull(1000);
+    processRecord->webSubWinTaskState_ = false;
+    cgroupEventHandler->CheckWebSubWinTaskStatus(ResType::RES_TYPE_WEB_SUBWIN_TASK, 1000, 1000);
+    EXPECT_FALSE(processRecord->webSubWinTaskState_);
+    // task was never started, so no state transition and no report must happen
+    EXPECT_EQ(g_reportCallCount, 0);
+}
 } // namespace CgroupSetting
 } // namespace ResourceSchedule
 } // namespace OHOS
